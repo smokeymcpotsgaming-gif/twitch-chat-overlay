@@ -1,0 +1,1460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Twitch Chat Overlay</title>
+<style>
+  /* ============================================================
+     Twitch Chat Overlay — local OBS browser source
+     Files: overlay.html (this) | settings.json | templates.json
+     Settings precedence: memory (cookie/localStorage) > JSON > built-in
+     ============================================================ */
+
+  :root {
+    --font: 'Segoe UI', 'Inter', system-ui, sans-serif;
+    --fs: 20px;
+    --fw: 500;
+    --lh: 1.4;
+    --msg-gap: 10px;
+    --msg-pad: 10px 14px;
+    --radius: 12px;
+    --border: 1px solid transparent;
+    --bg: rgba(17,17,24,0.72);
+    --text: #f2f2f5;
+    --badge-bg: rgba(255,255,255,0.12);
+    --badge-color: #e8e8ee;
+    --ts-color: rgba(255,255,255,0.45);
+    --sys-color: #ffd166;
+    --sys-bg: rgba(255,209,102,0.12);
+    --hi-bg: rgba(120,86,255,0.22);
+    --hi-border: #7856ff;
+    --emote-scale: 1.35;
+    --shadow: 0 1px 3px rgba(0,0,0,0.55);
+    --accent: #7856ff;
+    --blur: 6px;
+    --s: 1; /* responsive scale factor, set by JS */
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--page-bg, transparent);
+    overflow: hidden;
+  }
+
+  #chat {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    gap: calc(var(--msg-gap) * var(--s));
+    padding: calc(12px * var(--s));
+    overflow: hidden;
+    font-family: var(--font);
+  }
+
+  .msg {
+    font-size: calc(var(--fs) * var(--s));
+    font-weight: var(--fw);
+    line-height: var(--lh);
+    color: var(--text);
+    background: var(--bg);
+    border: var(--border);
+    border-radius: calc(var(--radius) * var(--s));
+    padding: calc(10px * var(--s)) calc(14px * var(--s));
+    backdrop-filter: blur(var(--blur));
+    -webkit-backdrop-filter: blur(var(--blur));
+    text-shadow: var(--shadow);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .msg.fadeup { animation: fadeup 260ms ease-out both; }
+  @keyframes fadeup {
+    from { opacity: 0; transform: translateY(calc(10px * var(--s))); }
+    to   { opacity: 1; transform: none; }
+  }
+
+  .msg.mention {
+    background: var(--hi-bg);
+    border-left: calc(3px * var(--s)) solid var(--hi-border);
+  }
+
+  .msg.system {
+    background: var(--sys-bg);
+    color: var(--sys-color);
+    text-align: center;
+    font-size: calc(var(--fs) * var(--s) * 0.82);
+    font-weight: 600;
+    border-color: transparent;
+  }
+
+  .msg.fade-out {
+    opacity: 0;
+    transition: opacity 700ms ease;
+    transform: translateY(calc(-6px * var(--s)));
+    transition: opacity 700ms ease, transform 700ms ease;
+  }
+
+  .badges {
+    display: inline-flex;
+    gap: calc(4px * var(--s));
+    vertical-align: middle;
+    margin-right: calc(6px * var(--s));
+  }
+
+  .badge {
+    font-size: calc(var(--fs) * var(--s) * 0.58);
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    line-height: 1;
+    padding: calc(3px * var(--s)) calc(6px * var(--s));
+    border-radius: calc(999px * var(--s));
+    background: var(--badge-bg);
+    color: var(--badge-color);
+    text-shadow: none;
+  }
+  .badge.b-broadcaster { background: #e91916; color: #fff; }
+  .badge.b-moderator   { background: #00ad03; color: #fff; }
+  .badge.b-vip         { background: #e005b9; color: #fff; }
+  .badge.b-subscriber  { background: #7856ff; color: #fff; }
+  .badge.b-staff       { background: #1f69ff; color: #fff; }
+  .badge.b-partner     { background: #1f69ff; color: #fff; }
+
+  .user {
+    font-weight: 700;
+    margin-right: calc(2px * var(--s));
+  }
+  .colon { opacity: 0.7; margin-right: calc(4px * var(--s)); }
+
+  .ts {
+    color: var(--ts-color);
+    font-size: calc(var(--fs) * var(--s) * 0.72);
+    font-weight: 500;
+    margin-right: calc(6px * var(--s));
+    text-shadow: none;
+  }
+
+  .emote {
+    height: calc(var(--fs) * var(--s) * var(--emote-scale));
+    width: auto;
+    vertical-align: middle;
+    margin: 0 calc(1px * var(--s));
+    image-rendering: auto;
+  }
+
+  /* ---------- status hint (auto-hidden) ---------- */
+  #status {
+    position: absolute;
+    left: calc(12px * var(--s));
+    top: calc(12px * var(--s));
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    font-size: calc(13px * var(--s));
+    color: rgba(255,255,255,0.85);
+    background: rgba(0,0,0,0.55);
+    padding: 8px 12px;
+    border-radius: 8px;
+    pointer-events: none;
+    transition: opacity 600ms ease;
+    max-width: 70%;
+  }
+  #status.hide { opacity: 0; }
+
+  /* ---------- waiting hint (centered; hides on first message) ---------- */
+  #waiting {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    font-size: clamp(13px, 2.2vmin, 17px);
+    color: rgba(255,255,255,0.85);
+    background: rgba(0,0,0,0.55);
+    padding: 10px 16px;
+    border-radius: 10px;
+    pointer-events: none;
+    max-width: 80%;
+    text-align: center;
+  }
+  #waiting.hidden { display: none; }
+
+  /* ================= FIRST-RUN SETUP PROMPT ================= */
+  #setup {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 900;
+  }
+  #setup.hidden { display: none; }
+  #setup .card {
+    background: rgba(18,18,26,0.94);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 16px;
+    padding: clamp(18px, 4vmin, 34px);
+    width: min(90%, 470px);
+    color: #f2f2f5;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    box-shadow: 0 14px 48px rgba(0,0,0,0.55);
+    box-sizing: border-box;
+    text-align: left;
+  }
+  #setup h2 { margin: 0 0 8px; font-size: clamp(18px, 3.4vmin, 26px); }
+  #setup p {
+    margin: 0 0 18px;
+    color: #9a9ab0;
+    font-size: clamp(12px, 2.2vmin, 15px);
+    line-height: 1.55;
+  }
+  #setup .field { display: flex; gap: 10px; flex-wrap: wrap; }
+  #setup input {
+    flex: 1 1 200px;
+    background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.2);
+    color: #fff;
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: clamp(14px, 2.6vmin, 18px);
+    outline: none;
+  }
+  #setup input:focus { border-color: var(--accent, #7856ff); }
+  #setup button {
+    background: var(--accent, #7856ff);
+    color: #fff;
+    border: none;
+    border-radius: 10px;
+    padding: 12px 22px;
+    font-size: clamp(14px, 2.6vmin, 18px);
+    font-weight: 700;
+    cursor: pointer;
+  }
+  #setup .row2 {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 14px;
+  }
+  #setup button.ghost {
+    background: rgba(255,255,255,0.1);
+    border: 1px solid rgba(255,255,255,0.18);
+    font-weight: 500;
+    padding: 9px 16px;
+    font-size: clamp(12px, 2.2vmin, 15px);
+  }
+  #setup .err {
+    color: #ff7b7b;
+    font-size: clamp(12px, 2.2vmin, 14px);
+    margin-top: 10px;
+    min-height: 1.2em;
+  }
+
+  /* ================= SETTINGS PANEL ================= */
+  #panel {
+    position: fixed;
+    inset: 0;
+    background: rgba(12,12,18,0.96);
+    color: #ececf2;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    font-size: 14px;
+    padding: 28px clamp(16px, 5vw, 60px);
+    overflow-y: auto;
+    z-index: 1000;
+    box-sizing: border-box;
+  }
+  #panel.hidden { display: none; }
+  #panel h2 { margin: 0 0 4px; font-size: 22px; }
+  #panel .sub { margin: 0 0 20px; color: #9a9ab0; font-size: 13px; }
+  #panel fieldset {
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin: 14px 0;
+    max-width: 980px;
+  }
+  #panel legend { padding: 0 6px; color: var(--accent); font-weight: 700; }
+  #panel label { display: block; margin: 8px 0; }
+  #panel .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 22px;
+    align-items: center;
+  }
+  #panel .row label { margin: 4px 0; }
+  #panel input[type="text"], #panel input[type="number"], #panel select {
+    background: rgba(255,255,255,0.08);
+    color: #fff;
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 14px;
+    min-width: 90px;
+  }
+  #panel input[type="text"] { min-width: 220px; }
+  #panel input[type="color"] {
+    width: 52px; height: 32px;
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 8px;
+    background: none; padding: 2px;
+  }
+  #panel input[type="range"] { vertical-align: middle; }
+  #panel button {
+    background: var(--accent);
+    color: #0c0c12;
+    font-weight: 700;
+    border: none;
+    border-radius: 8px;
+    padding: 10px 18px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  #panel button.ghost {
+    background: rgba(255,255,255,0.12);
+    color: #fff;
+    border: 1px solid rgba(255,255,255,0.2);
+  }
+  #panel .note { color: #9a9ab0; font-size: 12px; margin-top: 10px; }
+  #panel .checkline { display: inline-flex; align-items: center; gap: 8px; margin-right: 18px; }
+  #panel .checkline input { width: 17px; height: 17px; }
+</style>
+</head>
+<body>
+
+<div id="status">Loading overlay…</div>
+<div id="chat"></div>
+<div id="waiting" class="hidden"></div>
+
+<div id="setup" class="hidden">
+  <div class="card">
+    <h2>Connect your Twitch chat</h2>
+    <p>No login, no API key &mdash; just your channel name.<br>
+       In OBS: right-click the source &rarr; <b>Interactions&hellip;</b> to type here.</p>
+    <div class="field">
+      <input id="setup-channel" type="text" placeholder="your_channel_name" autocomplete="off" spellcheck="false">
+      <button id="setup-go">Connect</button>
+    </div>
+    <div class="err" id="setup-err"></div>
+    <div class="row2">
+      <button id="setup-demo" class="ghost">Try demo (twitchdev)</button>
+      <button id="setup-full" class="ghost">Open full settings&hellip;</button>
+    </div>
+  </div>
+</div>
+
+<div id="panel" class="hidden">
+  <h2>Twitch Chat Overlay — Settings</h2>
+  <p class="sub">Changes are remembered via cookie + localStorage <b>memory</b>. Memory overrides <code>settings.json</code>.
+     Use &ldquo;Copy settings.json&rdquo; to paste the values back into the file and make them permanent.
+     Press <b>S</b> (or Esc) to close this panel.</p>
+
+  <fieldset>
+    <legend>Connection &amp; layout</legend>
+    <div class="row">
+      <label>Twitch channel <input id="p-channel" type="text" placeholder="your_channel_name"></label>
+      <label>Template
+        <select id="p-template"></select>
+      </label>
+    </div>
+    <div class="row">
+      <label>Font size <input id="p-fontsize" type="number" min="8" max="72" step="1"></label>
+      <label>Scale mode
+        <select id="p-scale">
+          <option value="auto">auto (responsive)</option>
+          <option value="fixed">fixed</option>
+        </select>
+      </label>
+      <label>Max messages <input id="p-max" type="number" min="1" max="60" step="1"></label>
+      <label>Fade after (sec, 0 = never) <input id="p-fade" type="number" min="0" max="3600" step="1"></label>
+    </div>
+    <div class="row">
+      <label class="checkline"><input id="p-badges" type="checkbox"> Badges</label>
+      <label class="checkline"><input id="p-timestamps" type="checkbox"> Timestamps</label>
+      <label class="checkline"><input id="p-usercolors" type="checkbox"> Username colors</label>
+      <label class="checkline"><input id="p-hidecmd" type="checkbox"> Hide !commands</label>
+    </div>
+    <div class="row">
+      <label>Highlight messages mentioning <input id="p-mention" type="text" placeholder="username"></label>
+    </div>
+    <div class="row">
+      <label>Page background (for chroma key)
+        <select id="p-bgselect">
+          <option value="transparent">Transparent (default)</option>
+          <option value="#00ff00">Chroma green</option>
+          <option value="#ff00ff">Chroma magenta</option>
+          <option value="custom">Custom color…</option>
+        </select>
+      </label>
+      <label>Color <input id="p-bgcolor" type="color"></label>
+    </div>
+    <div class="row">
+      <label class="checkline"><input id="p-subs" type="checkbox"> Sub / resub notices</label>
+      <label class="checkline"><input id="p-raids" type="checkbox"> Raid notices</label>
+      <label class="checkline"><input id="p-notices" type="checkbox"> Room notices</label>
+    </div>
+  </fieldset>
+
+  <fieldset id="p-custom-box">
+    <legend>Custom template</legend>
+    <p class="note" style="margin-top:0">Active when Template = &ldquo;Custom&rdquo;. You can also edit these directly in <code>settings.json</code> → <code>customTemplate</code>.</p>
+    <div class="row">
+      <label>Background <input id="p-ct-bg" type="color"></label>
+      <label>Opacity <input id="p-ct-bgalpha" type="range" min="0" max="1" step="0.02"></label>
+      <label>Text <input id="p-ct-text" type="color"></label>
+      <label>Accent / highlight <input id="p-ct-accent" type="color"></label>
+    </div>
+    <div class="row">
+      <label>Font family <input id="p-ct-font" type="text"></label>
+      <label>Corner radius <input id="p-ct-radius" type="number" min="0" max="40" step="1"></label>
+      <label>Message gap <input id="p-ct-gap" type="number" min="0" max="40" step="1"></label>
+      <label>Backdrop blur <input id="p-ct-blur" type="number" min="0" max="30" step="1"></label>
+    </div>
+    <div class="row">
+      <label class="checkline"><input id="p-ct-shadow" type="checkbox"> Text shadow</label>
+    </div>
+  </fieldset>
+
+  <div class="row" style="margin-top:18px">
+    <button id="p-save">Save (memory)</button>
+    <button id="p-demo" class="ghost">Preview #twitchdev</button>
+    <button id="p-copy" class="ghost">Copy settings.json</button>
+    <button id="p-reset" class="ghost">Reset memory</button>
+    <button id="p-close" class="ghost">Close</button>
+  </div>
+  <p class="note">OBS tip: right-click the browser source &rarr; <b>Interactions&hellip;</b>, click inside the preview and press <b>S</b> to open this panel.</p>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ================= memory: cookies + localStorage ================= */
+  var MEM_KEY = 'tto_memory_v1';
+
+  var Memory = {
+    read: function () {
+      try {
+        var raw = window.localStorage.getItem(MEM_KEY);
+        if (raw) { return JSON.parse(raw); }
+      } catch (e) { /* ignore */ }
+      try {
+        var m = document.cookie.match(/(?:^|;\s*)tto_memory_v1=([^;]*)/);
+        if (m) { return JSON.parse(decodeURIComponent(m[1])); }
+      } catch (e) { /* ignore */ }
+      return null;
+    },
+    write: function (obj) {
+      var raw = JSON.stringify(obj);
+      try { window.localStorage.setItem(MEM_KEY, raw); } catch (e) { /* ignore */ }
+      try {
+        document.cookie = MEM_KEY + '=' + encodeURIComponent(raw) +
+          '; path=/; max-age=31536000; SameSite=Lax';
+      } catch (e) { /* ignore */ }
+    },
+    clear: function () {
+      try { window.localStorage.removeItem(MEM_KEY); } catch (e) { /* ignore */ }
+      try { document.cookie = MEM_KEY + '=; path=/; max-age=0'; } catch (e) { /* ignore */ }
+    }
+  };
+
+  /* ================= built-in defaults (mirrors the JSON files) ================= */
+  var DEFAULT_SETTINGS = {
+    channel: 'your_channel_name',
+    template: 'dark-glass',
+    behavior: {
+      maxMessages: 10,
+      messageFadeSeconds: 0,
+      scaleMode: 'auto',
+      pageBackground: 'transparent',
+      showBadges: true,
+      showTimestamps: false,
+      usernameColors: true,
+      hideCommandMessages: true,
+      showSubNotices: true,
+      showRaidNotices: true,
+      showRoomNotices: true,
+      highlightMention: ''
+    },
+    customTemplate: {
+      id: 'custom', name: 'Custom',
+      fontFamily: "'Segoe UI', 'Inter', system-ui, sans-serif",
+      fontSize: 20, fontWeight: 500, lineHeight: 1.4,
+      messageGap: 10, messagePadding: '10px 14px',
+      borderRadius: 12, border: '1px solid rgba(255,255,255,0.10)',
+      background: 'rgba(14,13,20,0.78)', textColor: '#f5f2ea',
+      usernameColors: true, usernameWeight: 700,
+      badgeBg: 'rgba(255,255,255,0.12)', badgeColor: '#f5f2ea',
+      timestampColor: 'rgba(245,242,234,0.45)',
+      systemColor: '#ffd166', systemBackground: 'rgba(255,209,102,0.12)',
+      highlightBackground: 'rgba(255,209,102,0.20)', highlightBorder: '#ffd166',
+      emoteScale: 1.35, textShadow: '0 1px 3px rgba(0,0,0,0.55)',
+      accent: '#ffd166', blur: 8, animation: 'fadeup'
+    }
+  };
+
+  var DEFAULT_TEMPLATES = [
+    {
+      id: 'dark-glass', name: 'Dark Glass',
+      fontFamily: "'Segoe UI', 'Inter', system-ui, sans-serif",
+      fontSize: 20, fontWeight: 500, lineHeight: 1.4,
+      messageGap: 10, messagePadding: '10px 14px',
+      borderRadius: 12, border: '1px solid rgba(255,255,255,0.08)',
+      background: 'rgba(17,17,24,0.72)', textColor: '#f2f2f5',
+      usernameColors: true, usernameWeight: 700,
+      badgeBg: 'rgba(255,255,255,0.12)', badgeColor: '#e8e8ee',
+      timestampColor: 'rgba(255,255,255,0.45)',
+      systemColor: '#ffd166', systemBackground: 'rgba(255,209,102,0.12)',
+      highlightBackground: 'rgba(120,86,255,0.22)', highlightBorder: '#7856ff',
+      emoteScale: 1.35, textShadow: '0 1px 3px rgba(0,0,0,0.55)',
+      accent: '#7856ff', blur: 6, animation: 'fadeup'
+    },
+    {
+      id: 'minimal-light', name: 'Minimal Light',
+      fontFamily: "'Segoe UI', 'Inter', system-ui, sans-serif",
+      fontSize: 20, fontWeight: 500, lineHeight: 1.45,
+      messageGap: 6, messagePadding: '6px 12px',
+      borderRadius: 8, border: 'none',
+      background: 'rgba(255,255,255,0.82)', textColor: '#1c1c22',
+      usernameColors: true, usernameWeight: 700,
+      badgeBg: 'rgba(0,0,0,0.08)', badgeColor: '#33333c',
+      timestampColor: 'rgba(28,28,34,0.45)',
+      systemColor: '#8a6d00', systemBackground: 'rgba(255,214,0,0.14)',
+      highlightBackground: 'rgba(0,122,255,0.12)', highlightBorder: '#007aff',
+      emoteScale: 1.35, textShadow: 'none',
+      accent: '#007aff', blur: 6, animation: 'fadeup'
+    },
+    {
+      id: 'neon', name: 'Neon',
+      fontFamily: "'Consolas', 'SF Mono', 'Courier New', monospace",
+      fontSize: 19, fontWeight: 600, lineHeight: 1.4,
+      messageGap: 10, messagePadding: '10px 14px',
+      borderRadius: 4, border: '1px solid rgba(0,255,229,0.35)',
+      background: 'rgba(8,6,20,0.82)', textColor: '#eafcff',
+      usernameColors: true, usernameWeight: 700,
+      badgeBg: 'rgba(0,255,229,0.14)', badgeColor: '#00ffe5',
+      timestampColor: 'rgba(0,255,229,0.5)',
+      systemColor: '#ff4fd8', systemBackground: 'rgba(255,79,216,0.14)',
+      highlightBackground: 'rgba(0,255,229,0.16)', highlightBorder: '#00ffe5',
+      emoteScale: 1.3, textShadow: '0 0 8px rgba(0,255,229,0.35)',
+      accent: '#00ffe5', blur: 0, animation: 'fadeup'
+    },
+    {
+      id: 'boxed-classic', name: 'Boxed Classic',
+      fontFamily: 'Arial, Helvetica, sans-serif',
+      fontSize: 18, fontWeight: 500, lineHeight: 1.35,
+      messageGap: 6, messagePadding: '8px 10px',
+      borderRadius: 3, border: '1px solid rgba(255,255,255,0.25)',
+      background: 'rgba(0,0,0,0.78)', textColor: '#ffffff',
+      usernameColors: true, usernameWeight: 700,
+      badgeBg: 'rgba(255,255,255,0.18)', badgeColor: '#ffffff',
+      timestampColor: 'rgba(255,255,255,0.55)',
+      systemColor: '#ffe066', systemBackground: 'rgba(255,224,102,0.14)',
+      highlightBackground: 'rgba(255,224,102,0.16)', highlightBorder: '#ffe066',
+      emoteScale: 1.3, textShadow: 'none',
+      accent: '#ffe066', blur: 0, animation: 'none'
+    }
+  ];
+
+  /* ================= state ================= */
+  var state = {
+    settings: null,
+    templates: null,
+    tpl: null,
+    ws: null,
+    retryTimer: null,
+    retryDelay: 1000,
+    channel: '',
+    connected: false
+  };
+
+  var chatEl = document.getElementById('chat');
+  var statusEl = document.getElementById('status');
+
+  /* ================= helpers ================= */
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+
+  function shallowMerge(base, extra) {
+    if (!extra) { return base; }
+    for (var k in extra) {
+      if (Object.prototype.hasOwnProperty.call(extra, k)) { base[k] = extra[k]; }
+    }
+    return base;
+  }
+
+  function loadJSON(url) {
+    return fetch(url, { cache: 'no-store' }).then(function (res) {
+      if (!res.ok) { throw new Error('HTTP ' + res.status); }
+      return res.json();
+    }).catch(function (err) {
+      console.warn('[overlay] Could not load ' + url + ' — using built-in defaults. (' + err.message + ')');
+      return null;
+    });
+  }
+
+  function escapeHTML(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function decodeIRC(s) {
+    return s.replace(/\\([snr\\:])/g, function (m, c) {
+      return c === 'n' ? '\n' : c === 'r' ? '\r' : c === 's' ? ' ' : c === ':' ? ';' : '\\';
+    });
+  }
+
+  function clamp(min, v, max) { return Math.max(min, Math.min(max, v)); }
+
+  /* ---- color utilities (for the custom-template panel) ---- */
+  function rgbToHex(r, g, b) {
+    function h(n) { return ('0' + n.toString(16)).slice(-2); }
+    return '#' + h(r) + h(g) + h(b);
+  }
+  function parseColor(str) {
+    str = (str || '').trim();
+    var m = str.match(/^#([0-9a-f]{3})$/i);
+    if (m) {
+      return {
+        hex: '#' + m[1][0] + m[1][0] + m[1][1] + m[1][1] + m[1][2] + m[1][2],
+        alpha: 1
+      };
+    }
+    m = str.match(/^#([0-9a-f]{6})$/i);
+    if (m) { return { hex: '#' + m[1], alpha: 1 }; }
+    m = str.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)$/i);
+    if (m) {
+      return {
+        hex: rgbToHex(+m[1], +m[2], +m[3]),
+        alpha: m[4] === undefined ? 1 : parseFloat(m[4])
+      };
+    }
+    return { hex: '#0e0d14', alpha: 0.78 };
+  }
+  function hexToRgba(hex, a) {
+    var m = (hex || '#000000').match(/^#([0-9a-f]{6})$/i);
+    if (!m) { return 'rgba(0,0,0,' + a + ')'; }
+    var n = parseInt(m[1], 16);
+    return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')';
+  }
+
+  /* ================= query-string config (used by the OBS plugin) =================
+     Precedence: memory > query params (when changed) > JSON files > built-ins.
+     The plugin rewrites the query string whenever its properties change; that
+     change is detected via the query hash, so plugin edits always take effect
+     while panel ("Save to memory") tweaks survive reloads until then.          */
+  function parseQuery(search) {
+    var out = {};
+    var qs = String(search || '').replace(/^\?/, '');
+    if (!qs) { return out; }
+    qs.split('&').forEach(function (pair) {
+      if (!pair) { return; }
+      var eq = pair.indexOf('=');
+      var k = eq < 0 ? pair : pair.slice(0, eq);
+      var v = eq < 0 ? '' : pair.slice(eq + 1);
+      try { out[decodeURIComponent(k)] = decodeURIComponent(v.replace(/\+/g, ' ')); }
+      catch (e) { out[k] = v; }
+    });
+    return out;
+  }
+
+  function applyQueryOverrides(q) {
+    var s = state.settings;
+    if (q.channel) { s.channel = q.channel; }
+    if (q.template) { s.template = q.template; }
+    var b = s.behavior;
+    if (q.max != null && q.max !== '') { b.maxMessages = parseInt(q.max, 10) || b.maxMessages; }
+    if (q.fade != null && q.fade !== '') { b.messageFadeSeconds = parseInt(q.fade, 10) || 0; }
+    if (q.scale) { b.scaleMode = q.scale; }
+    if (q.fontsize != null && q.fontsize !== '') { b.fontSize = parseInt(q.fontsize, 10) || b.fontSize; }
+    if (q.badges != null && q.badges !== '') { b.showBadges = q.badges === '1'; }
+    if (q.timestamps != null && q.timestamps !== '') { b.showTimestamps = q.timestamps === '1'; }
+    if (q.usercolors != null && q.usercolors !== '') { b.usernameColors = q.usercolors === '1'; }
+    if (q.hidecmd != null && q.hidecmd !== '') { b.hideCommandMessages = q.hidecmd === '1'; }
+    if (q.subs != null && q.subs !== '') { b.showSubNotices = q.subs === '1'; }
+    if (q.raids != null && q.raids !== '') { b.showRaidNotices = q.raids === '1'; }
+    if (q.notices != null && q.notices !== '') { b.showRoomNotices = q.notices === '1'; }
+    if (q.mention != null) { b.highlightMention = q.mention; }
+    if (q.pagebg != null && q.pagebg !== '') { b.pageBackground = q.pagebg; }
+
+    var c = s.customTemplate;
+    if (q.ctbg) {
+      c.background = hexToRgba(q.ctbg, q.ctbgalpha != null ? (parseInt(q.ctbgalpha, 10) / 100) : 1);
+    } else if (q.ctbgalpha != null && q.ctbgalpha !== '') {
+      c.background = hexToRgba(parseColor(c.background).hex, parseInt(q.ctbgalpha, 10) / 100);
+    }
+    if (q.cttext) { c.textColor = q.cttext; }
+    if (q.ctaccent) { c.accent = q.ctaccent; c.highlightBorder = q.ctaccent; }
+    if (q.ctfont) { c.fontFamily = q.ctfont; }
+    if (q.ctradius != null && q.ctradius !== '') { c.borderRadius = parseInt(q.ctradius, 10) || 0; }
+    if (q.ctgap != null && q.ctgap !== '') { c.messageGap = parseInt(q.ctgap, 10) || 0; }
+    if (q.ctblur != null && q.ctblur !== '') { c.blur = parseInt(q.ctblur, 10) || 0; }
+    if (q.ctshadow != null && q.ctshadow !== '') {
+      c.textShadow = q.ctshadow === '1' ? '0 1px 3px rgba(0,0,0,0.55)' : 'none';
+    }
+  }
+
+  /* ================= config assembly ================= */
+  function currentTemplate() {
+    var id = state.settings.template;
+    var tpl;
+    if (id === 'custom') {
+      tpl = clone(state.settings.customTemplate);
+    } else {
+      tpl = null;
+      for (var i = 0; i < state.templates.length; i++) {
+        if (state.templates[i].id === id) { tpl = clone(state.templates[i]); break; }
+      }
+      if (!tpl) { tpl = clone(state.templates[0] || DEFAULT_TEMPLATES[0]); }
+    }
+    if (state.settings.behavior.fontSize) {
+      tpl.fontSize = state.settings.behavior.fontSize;
+    }
+    return tpl;
+  }
+
+  function applyPageBackground() {
+    var bg = (state.settings && state.settings.behavior.pageBackground) || 'transparent';
+    document.documentElement.style.setProperty('--page-bg', bg);
+  }
+
+  function applyTemplate(tpl) {
+    state.tpl = tpl;
+    var r = document.documentElement.style;
+    r.setProperty('--font', tpl.fontFamily);
+    r.setProperty('--fs', (tpl.fontSize || 20) + 'px');
+    r.setProperty('--fw', tpl.fontWeight || 500);
+    r.setProperty('--lh', tpl.lineHeight || 1.4);
+    r.setProperty('--msg-gap', (tpl.messageGap != null ? tpl.messageGap : 10) + 'px');
+    r.setProperty('--radius', (tpl.borderRadius != null ? tpl.borderRadius : 12) + 'px');
+    r.setProperty('--border', tpl.border || '1px solid transparent');
+    r.setProperty('--bg', tpl.background || 'rgba(17,17,24,0.72)');
+    r.setProperty('--text', tpl.textColor || '#f2f2f5');
+    r.setProperty('--badge-bg', tpl.badgeBg || 'rgba(255,255,255,0.12)');
+    r.setProperty('--badge-color', tpl.badgeColor || '#e8e8ee');
+    r.setProperty('--ts-color', tpl.timestampColor || 'rgba(255,255,255,0.45)');
+    r.setProperty('--sys-color', tpl.systemColor || '#ffd166');
+    r.setProperty('--sys-bg', tpl.systemBackground || 'rgba(255,209,102,0.12)');
+    r.setProperty('--hi-bg', tpl.highlightBackground || 'rgba(120,86,255,0.22)');
+    r.setProperty('--hi-border', tpl.highlightBorder || '#7856ff');
+    r.setProperty('--emote-scale', tpl.emoteScale != null ? tpl.emoteScale : 1.35);
+    r.setProperty('--shadow', tpl.textShadow || 'none');
+    r.setProperty('--accent', tpl.accent || '#7856ff');
+    r.setProperty('--blur', (tpl.blur || 0) + 'px');
+    applyPageBackground();
+  }
+
+  /* ================= responsive scaling ================= */
+  function rescale() {
+    var w = window.innerWidth, h = window.innerHeight;
+    var s = 1;
+    if (state.settings && state.settings.behavior.scaleMode !== 'fixed') {
+      s = clamp(0.5, Math.min(w / 480, h / 280), 2.2);
+    }
+    document.documentElement.style.setProperty('--s', s);
+  }
+  window.addEventListener('resize', rescale);
+
+  /* ================= status hint ================= */
+  var statusTimer = null;
+  function setStatus(text, autoHide) {
+    statusEl.textContent = text;
+    statusEl.classList.remove('hide');
+    if (statusTimer) { clearTimeout(statusTimer); statusTimer = null; }
+    if (autoHide) {
+      statusTimer = setTimeout(function () { statusEl.classList.add('hide'); }, 3500);
+    }
+  }
+
+  var waitingEl = document.getElementById('waiting');
+  function showWaiting(text) {
+    waitingEl.textContent = text;
+    waitingEl.classList.remove('hidden');
+  }
+  function hideWaiting() {
+    waitingEl.classList.add('hidden');
+  }
+
+  /* ================= rendering ================= */
+  var BADGES = {
+    broadcaster: ['STREAMER', 'b-broadcaster'],
+    moderator: ['MOD', 'b-moderator'],
+    vip: ['VIP', 'b-vip'],
+    subscriber: ['SUB', 'b-subscriber'],
+    founder: ['FOUNDER', 'b-subscriber'],
+    staff: ['STAFF', 'b-staff'],
+    partner: ['PARTNER', 'b-partner'],
+    turbo: ['TURBO', ''],
+    prime: ['PRIME', ''],
+    bits: ['BITS', ''],
+    'sub-gifter': ['GIFTER', 'b-subscriber']
+  };
+
+  function badgeHTML(badgesTag, badgeInfoTag) {
+    if (!state.settings.behavior.showBadges || !badgesTag) { return ''; }
+    var months = '';
+    if (badgeInfoTag) {
+      var mi = /(?:^|;)subscriber\/(\d+)/.exec(badgeInfoTag);
+      if (mi) { months = ' ' + mi[1]; }
+    }
+    var out = '';
+    badgesTag.split(',').forEach(function (pair) {
+      var key = pair.split('/')[0];
+      var def = BADGES[key];
+      if (!def) { return; }
+      var label = def[0] + (key === 'subscriber' || key === 'founder' ? months : '');
+      out += '<span class="badge ' + def[1] + '">' + escapeHTML(label) + '</span>';
+    });
+    return out ? '<span class="badges">' + out + '</span>' : '';
+  }
+
+  var USER_PALETTE = [
+    '#ff7f50', '#ffa07a', '#ffd700', '#adff2f', '#00fa9a', '#40e0d0',
+    '#1e90ff', '#9370db', '#ff69b4', '#ff6347', '#00ced1', '#7b68ee',
+    '#32cd32', '#ff8c00', '#00bfff', '#ba55d3'
+  ];
+  function hashStr(s) {
+    var h = 0;
+    for (var i = 0; i < s.length; i++) { h = ((h << 5) - h + s.charCodeAt(i)) | 0; }
+    return Math.abs(h);
+  }
+  function userColor(tags) {
+    if (!state.settings.behavior.usernameColors) { return 'var(--text)'; }
+    if (tags.color) { return tags.color; }
+    return USER_PALETTE[hashStr((tags.login || tags['display-name'] || 'user').toLowerCase()) % USER_PALETTE.length];
+  }
+
+  function renderText(text, emoteTag) {
+    if (!emoteTag) { return escapeHTML(text); }
+    var ranges = [];
+    emoteTag.split('/').forEach(function (group) {
+      var parts = group.split(':');
+      if (!parts[1]) { return; }
+      parts[1].split(',').forEach(function (r) {
+        var se = r.split('-');
+        ranges.push({ id: parts[0], s: +se[0], e: +se[1] });
+      });
+    });
+    ranges.sort(function (a, b) { return a.s - b.s; });
+    var out = '', cursor = 0;
+    ranges.forEach(function (r) {
+      if (r.s < cursor || r.s > text.length - 1) { return; }
+      out += escapeHTML(text.slice(cursor, r.s));
+      var alt = text.slice(r.s, r.e + 1);
+      out += '<img class="emote" alt="' + escapeHTML(alt) + '" src="https://static-cdn.jtvnw.net/emoticons/v2/' +
+        encodeURIComponent(r.id) + '/default/light/2.0">';
+      cursor = r.e + 1;
+    });
+    out += escapeHTML(text.slice(cursor));
+    return out;
+  }
+
+  function fmtTime(ts) {
+    var d = new Date(ts);
+    return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+  }
+
+  function trimChat() {
+    var max = state.settings.behavior.maxMessages || 10;
+    while (chatEl.children.length > max) {
+      chatEl.removeChild(chatEl.firstElementChild);
+    }
+  }
+
+  function scheduleFade(el) {
+    var sec = state.settings.behavior.messageFadeSeconds || 0;
+    if (sec > 0) {
+      setTimeout(function () {
+        el.classList.add('fade-out');
+        setTimeout(function () {
+          if (el.parentNode) { el.parentNode.removeChild(el); }
+        }, 800);
+      }, sec * 1000);
+    }
+  }
+
+  function addMessage(tags, text) {
+    hideWaiting();
+    // real chat flowing? stop the sample messages and celebrate
+    if (state.sampleTimer && tags.id && String(tags.id).indexOf('demo-') !== 0) {
+      clearInterval(state.sampleTimer);
+      state.sampleTimer = null;
+      if (state.demoMode) {
+        setStatus('Live chat from #' + state.channel + ' is flowing!', true);
+      }
+    }
+    var b = state.settings.behavior;
+    if (b.hideCommandMessages && /^!\S/.test(text)) { return; }
+
+    var el = document.createElement('div');
+    el.className = 'msg';
+    if (state.tpl.animation !== 'none') { el.classList.add('fadeup'); }
+
+    if (tags.id) { el.setAttribute('data-id', tags.id); }
+    if (tags.login) { el.setAttribute('data-user', tags.login); }
+
+    var mention = (b.highlightMention || '').trim().toLowerCase();
+    if (mention && text.toLowerCase().indexOf(mention) !== -1) {
+      el.classList.add('mention');
+    }
+
+    var tsHTML = b.showTimestamps && tags['tmi-sent-ts']
+      ? '<span class="ts">' + fmtTime(+tags['tmi-sent-ts']) + '</span>' : '';
+
+    var display = tags['display-name'] || tags.login || 'anonymous';
+    var html = tsHTML + badgeHTML(tags.badges, tags['badge-info']) +
+      '<span class="user" style="color:' + userColor(tags) + '">' + escapeHTML(display) + '</span>' +
+      '<span class="colon">:</span>' +
+      '<span class="text">' + renderText(text, tags.emotes) + '</span>';
+    el.innerHTML = html;
+
+    chatEl.appendChild(el);
+    trimChat();
+    scheduleFade(el);
+  }
+
+  function addSystem(text) {
+    hideWaiting();
+    var el = document.createElement('div');
+    el.className = 'msg system';
+    if (state.tpl.animation !== 'none') { el.classList.add('fadeup'); }
+    el.textContent = text;
+    chatEl.appendChild(el);
+    trimChat();
+    scheduleFade(el);
+  }
+
+  function removeUserMessages(login) {
+    var msgs = chatEl.querySelectorAll('[data-user="' + login.replace(/"/g, '') + '"]');
+    for (var i = 0; i < msgs.length; i++) {
+      (function (el) {
+        el.classList.add('fade-out');
+        setTimeout(function () {
+          if (el.parentNode) { el.parentNode.removeChild(el); }
+        }, 800);
+      })(msgs[i]);
+    }
+  }
+
+  /* ================= IRC parsing ================= */
+  function parseLine(line) {
+    var tags = {}, idx = 0, prefix = '';
+    if (line.charAt(0) === '@') {
+      var sp = line.indexOf(' ');
+      line.slice(1, sp).split(';').forEach(function (t) {
+        var eq = t.indexOf('=');
+        if (eq < 0) { tags[t] = ''; }
+        else { tags[t.slice(0, eq)] = decodeIRC(t.slice(eq + 1)); }
+      });
+      idx = sp + 1;
+    }
+    if (line.charAt(idx) === ':') {
+      var sp2 = line.indexOf(' ', idx);
+      prefix = line.slice(idx + 1, sp2);
+      tags.login = prefix.split('!')[0]; // login name lives in the prefix, not the tags
+      idx = sp2 + 1;
+    }
+    var params = [];
+    while (idx < line.length) {
+      if (line.charAt(idx) === ':') { params.push(line.slice(idx + 1)); break; }
+      var sp3 = line.indexOf(' ', idx);
+      if (sp3 < 0) { sp3 = line.length; }
+      params.push(line.slice(idx, sp3));
+      idx = sp3 + 1;
+      while (line.charAt(idx) === ' ') { idx++; }
+    }
+    var command = params.shift();
+    return { tags: tags, prefix: prefix, command: command, params: params };
+  }
+
+  var SUB_MSGIDS = {
+    sub: 1, resub: 1, subgift: 1, anonsubgift: 1,
+    submysterygift: 1, giftpaidupgrade: 1, anongiftpaidupgrade: 1, primepaidupgrade: 1
+  };
+
+  function handleLine(line) {
+    if (line.indexOf('PING') === 0) {
+      if (state.ws && state.ws.readyState === 1) { state.ws.send('PONG :tmi.twitch.tv'); }
+      return;
+    }
+    var m = parseLine(line);
+    var b = state.settings.behavior;
+
+    switch (m.command) {
+      case 'PRIVMSG': {
+        var text = m.params.length > 1 ? m.params[1] : m.params[0];
+        addMessage(m.tags, text);
+        break;
+      }
+      case 'USERNOTICE': {
+        var msgId = m.tags['msg-id'] || '';
+        var sysMsg = m.tags['system-msg'] ? decodeIRC(m.tags['system-msg']) : 'A notification occurred.';
+        if (msgId === 'raid' && !b.showRaidNotices) { return; }
+        if (SUB_MSGIDS[msgId] && !b.showSubNotices) { return; }
+        if (msgId === 'ritual' && !b.showRoomNotices) { return; }
+        addSystem(sysMsg);
+        if (m.params.length > 1 && m.params[1]) {
+          addMessage(m.tags, m.params[1]); // resub message text
+        }
+        break;
+      }
+      case 'NOTICE': {
+        if (!b.showRoomNotices) { return; }
+        var notice = m.params.length > 1 ? m.params[1] : m.params[0];
+        if (notice) { addSystem(notice); }
+        break;
+      }
+      case 'CLEARCHAT': {
+        if (m.params.length > 1 && m.params[1]) {
+          removeUserMessages(m.params[1]);
+        } else {
+          chatEl.innerHTML = '';
+        }
+        break;
+      }
+      case 'CLEARMSG': {
+        var target = m.tags['target-msg-id'];
+        if (target) {
+          var el = chatEl.querySelector('[data-id="' + target.replace(/"/g, '') + '"]');
+          if (el) {
+            el.classList.add('fade-out');
+            setTimeout(function () {
+              if (el.parentNode) { el.parentNode.removeChild(el); }
+            }, 800);
+          }
+        }
+        break;
+      }
+      default:
+        break; // ROOMSTATE / USERSTATE / GLOBALUSERSTATE / etc.
+    }
+  }
+
+  /* ================= websocket ================= */
+  function normalizeChannel(ch) {
+    return String(ch || '').trim().replace(/^#/, '').replace(/[^A-Za-z0-9_]/g, '').toLowerCase();
+  }
+
+  function scheduleReconnect() {
+    if (state.retryTimer) { clearTimeout(state.retryTimer); }
+    state.retryTimer = setTimeout(connect, state.retryDelay);
+    state.retryDelay = Math.min(state.retryDelay * 1.8, 30000);
+  }
+
+  function connect() {
+    if (state.retryTimer) { clearTimeout(state.retryTimer); state.retryTimer = null; }
+    if (state.ws) {
+      state.ws.onclose = null;
+      state.ws.onmessage = null;
+      try { state.ws.close(); } catch (e) { /* ignore */ }
+    }
+
+    var channel = normalizeChannel(state.settings.channel);
+    if (!channel || channel === 'your_channel_name') {
+      openSetup(); // no channel yet — ask for one instead of failing
+      return;
+    }
+    state.channel = channel;
+
+    setStatus('Connecting to #' + channel + '…');
+    var ws;
+    try {
+      ws = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
+    } catch (e) {
+      setStatus('WebSocket failed — retrying…');
+      scheduleReconnect();
+      return;
+    }
+    state.ws = ws;
+
+    ws.onopen = function () {
+      state.retryDelay = 1000;
+      ws.send('PASS SCHMOOPIIE');
+      ws.send('NICK justinfan' + (10000 + Math.floor(Math.random() * 89999)));
+      ws.send('CAP REQ :twitch.tv/tags twitch.tv/commands');
+      ws.send('JOIN #' + channel);
+      state.connected = true;
+      if (state.demoMode) {
+        document.title = 'Twitch Chat Overlay — demo (#' + channel + ')';
+        setStatus('Demo: live chat from #' + channel + ' — press S to set your own channel.', true);
+      } else {
+        document.title = 'Twitch Chat Overlay';
+        setStatus('Connected to #' + channel, true);
+      }
+      if (!chatEl.children.length) {
+        showWaiting(state.demoMode
+          ? 'Sample chat below — live messages from #' + channel + ' appear as chat speaks'
+          : 'Connected to #' + channel + ' — waiting for chat messages…');
+      }
+    };
+
+    ws.onmessage = function (ev) {
+      var lines = String(ev.data).split('\r\n');
+      for (var i = 0; i < lines.length; i++) {
+        if (lines[i]) { handleLine(lines[i]); }
+      }
+    };
+
+    ws.onclose = function () {
+      state.connected = false;
+      setStatus('Disconnected from #' + channel + ' — reconnecting…');
+      scheduleReconnect();
+    };
+
+    ws.onerror = function () {
+      try { ws.close(); } catch (e) { /* ignore */ }
+    };
+  }
+
+  /* ================= first-run setup prompt ================= */
+  var setupEl = document.getElementById('setup');
+  var setupInput = document.getElementById('setup-channel');
+  var setupErr = document.getElementById('setup-err');
+
+  function saveMemory() {
+    var s = state.settings;
+    Memory.write({
+      channel: s.channel,
+      template: s.template,
+      behavior: s.behavior,
+      customTemplate: s.customTemplate,
+      queryHash: state.queryHash
+    });
+  }
+
+  function openSetup() {
+    var prev = state.settings.channel;
+    setupInput.value = (prev && prev !== 'your_channel_name') ? prev : '';
+    setupErr.textContent = '';
+    setupEl.classList.remove('hidden');
+    statusEl.classList.add('hide');
+    try { setupInput.focus(); } catch (e) { /* ignore */ }
+  }
+
+  function closeSetup() {
+    setupEl.classList.add('hidden');
+  }
+
+  /* Demo: live #twitchdev chat plus sample messages so it's never blank. */
+  function runDemoChannel() {
+    state.settings.channel = 'twitchdev';
+    state.demoMode = true;
+    closeSetup();
+    closePanel();
+    chatEl.innerHTML = '';
+    connect();
+    startDemo(); // sample messages until real chat arrives (then they stop)
+  }
+
+  function setupSubmit() {
+    var ch = normalizeChannel(setupInput.value);
+    if (!ch || ch === 'your_channel_name') {
+      setupErr.textContent = 'Enter a channel name — the part after twitch.tv/';
+      try { setupInput.focus(); } catch (e) { /* ignore */ }
+      return;
+    }
+    state.settings.channel = ch;
+    state.demoMode = false;
+    saveMemory(); // remembered for next time (cookie + localStorage)
+    closeSetup();
+    chatEl.innerHTML = '';
+    connect();
+  }
+
+  document.getElementById('setup-go').addEventListener('click', setupSubmit);
+  document.getElementById('setup-demo').addEventListener('click', runDemoChannel);
+  setupInput.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); setupSubmit(); }
+    else if (e.key === 'Escape') { closeSetup(); }
+  });
+  document.getElementById('setup-full').addEventListener('click', function () {
+    openPanel();
+  });
+
+  /* ================= settings panel ================= */
+  var panel = document.getElementById('panel');
+  var els = {};
+  [
+    'p-channel', 'p-template', 'p-fontsize', 'p-scale', 'p-max', 'p-fade',
+    'p-badges', 'p-timestamps', 'p-usercolors', 'p-hidecmd', 'p-mention',
+    'p-bgselect', 'p-bgcolor',
+    'p-subs', 'p-raids', 'p-notices',
+    'p-ct-bg', 'p-ct-bgalpha', 'p-ct-text', 'p-ct-accent', 'p-ct-font',
+    'p-ct-radius', 'p-ct-gap', 'p-ct-blur', 'p-ct-shadow'
+  ].forEach(function (id) { els[id] = document.getElementById(id); });
+
+  function buildTemplateOptions() {
+    var sel = els['p-template'];
+    sel.innerHTML = '';
+    state.templates.forEach(function (t) {
+      var opt = document.createElement('option');
+      opt.value = t.id;
+      opt.textContent = t.name;
+      sel.appendChild(opt);
+    });
+    var custom = document.createElement('option');
+    custom.value = 'custom';
+    custom.textContent = 'Custom (edit below / in JSON)';
+    sel.appendChild(custom);
+  }
+
+  function fillPanel() {
+    var s = state.settings;
+    els['p-channel'].value = s.channel;
+    els['p-template'].value = s.template;
+    els['p-fontsize'].value = s.behavior.fontSize || (currentTemplate().fontSize || 20);
+    els['p-scale'].value = s.behavior.scaleMode || 'auto';
+    els['p-max'].value = s.behavior.maxMessages;
+    els['p-fade'].value = s.behavior.messageFadeSeconds;
+    els['p-badges'].checked = !!s.behavior.showBadges;
+    els['p-timestamps'].checked = !!s.behavior.showTimestamps;
+    els['p-usercolors'].checked = !!s.behavior.usernameColors;
+    els['p-hidecmd'].checked = !!s.behavior.hideCommandMessages;
+    els['p-mention'].value = s.behavior.highlightMention || '';
+
+    var pg = (s.behavior.pageBackground || 'transparent').toLowerCase();
+    if (pg === 'transparent') {
+      els['p-bgselect'].value = 'transparent';
+      els['p-bgcolor'].value = '#00ff00';
+    } else if (pg === '#00ff00' || pg === '#ff00ff') {
+      els['p-bgselect'].value = pg;
+      els['p-bgcolor'].value = pg;
+    } else {
+      els['p-bgselect'].value = 'custom';
+      els['p-bgcolor'].value = parseColor(pg).hex;
+    }
+    els['p-subs'].checked = s.behavior.showSubNotices !== false;
+    els['p-raids'].checked = s.behavior.showRaidNotices !== false;
+    els['p-notices'].checked = s.behavior.showRoomNotices !== false;
+
+    var c = s.customTemplate;
+    var bg = parseColor(c.background);
+    els['p-ct-bg'].value = bg.hex;
+    els['p-ct-bgalpha'].value = bg.alpha;
+    els['p-ct-text'].value = parseColor(c.textColor).hex;
+    els['p-ct-accent'].value = parseColor(c.accent).hex;
+    els['p-ct-font'].value = c.fontFamily;
+    els['p-ct-radius'].value = c.borderRadius;
+    els['p-ct-gap'].value = c.messageGap;
+    els['p-ct-blur'].value = c.blur;
+    els['p-ct-shadow'].checked = c.textShadow && c.textShadow !== 'none';
+  }
+
+  function readPanel() {
+    var s = state.settings;
+    s.channel = els['p-channel'].value.trim();
+    s.template = els['p-template'].value;
+    s.behavior.fontSize = parseInt(els['p-fontsize'].value, 10) || 20;
+    s.behavior.scaleMode = els['p-scale'].value;
+    s.behavior.maxMessages = parseInt(els['p-max'].value, 10) || 10;
+    s.behavior.messageFadeSeconds = parseInt(els['p-fade'].value, 10) || 0;
+    s.behavior.showBadges = els['p-badges'].checked;
+    s.behavior.showTimestamps = els['p-timestamps'].checked;
+    s.behavior.usernameColors = els['p-usercolors'].checked;
+    s.behavior.hideCommandMessages = els['p-hidecmd'].checked;
+    s.behavior.highlightMention = els['p-mention'].value.trim();
+    var bgSel = els['p-bgselect'].value;
+    s.behavior.pageBackground = bgSel === 'custom' ? els['p-bgcolor'].value : bgSel;
+    s.behavior.showSubNotices = els['p-subs'].checked;
+    s.behavior.showRaidNotices = els['p-raids'].checked;
+    s.behavior.showRoomNotices = els['p-notices'].checked;
+
+    var c = s.customTemplate;
+    c.background = hexToRgba(els['p-ct-bg'].value, parseFloat(els['p-ct-bgalpha'].value));
+    c.textColor = els['p-ct-text'].value;
+    c.accent = els['p-ct-accent'].value;
+    c.highlightBorder = els['p-ct-accent'].value;
+    c.fontFamily = els['p-ct-font'].value;
+    c.borderRadius = parseInt(els['p-ct-radius'].value, 10) || 0;
+    c.messageGap = parseInt(els['p-ct-gap'].value, 10) || 0;
+    c.blur = parseInt(els['p-ct-blur'].value, 10) || 0;
+    c.textShadow = els['p-ct-shadow'].checked ? '0 1px 3px rgba(0,0,0,0.55)' : 'none';
+    return s;
+  }
+
+  function buildSettingsJSON() {
+    var s = readPanel();
+    return JSON.stringify({
+      channel: s.channel,
+      template: s.template,
+      behavior: s.behavior,
+      customTemplate: s.customTemplate
+    }, null, 2);
+  }
+
+  function openPanel() {
+    fillPanel();
+    panel.classList.remove('hidden');
+  }
+  function closePanel() {
+    panel.classList.add('hidden');
+    panel.blur();
+  }
+
+  document.getElementById('p-save').addEventListener('click', function () {
+    readPanel();
+    state.demoMode = false;
+    saveMemory();
+    applyTemplate(currentTemplate());
+    rescale();
+    chatEl.innerHTML = '';
+    connect();
+    setStatus('Settings saved to memory.', true);
+    closePanel();
+  });
+
+  document.getElementById('p-copy').addEventListener('click', function () {
+    var text = buildSettingsJSON();
+    function done() { setStatus('settings.json contents copied to clipboard.', true); }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text, done); });
+    } else {
+      fallbackCopy(text, done);
+    }
+    function fallbackCopy(t, cb) {
+      var ta = document.createElement('textarea');
+      ta.value = t;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (e) { /* ignore */ }
+      document.body.removeChild(ta);
+      cb();
+    }
+  });
+
+  document.getElementById('p-demo').addEventListener('click', runDemoChannel);
+
+  document.getElementById('p-reset').addEventListener('click', function () {
+    Memory.clear();
+    setStatus('Memory cleared. Reloading from JSON files…', true);
+    setTimeout(function () { window.location.reload(); }, 400);
+  });
+
+  document.getElementById('p-close').addEventListener('click', closePanel);
+
+  document.addEventListener('keydown', function (e) {
+    var tag = (e.target && e.target.tagName || '').toLowerCase();
+    var typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+    if (e.key === 'Escape') { closePanel(); return; }
+    if (!typing && (e.key === 's' || e.key === 'S')) {
+      if (panel.classList.contains('hidden')) { openPanel(); }
+      else { closePanel(); }
+    }
+  });
+
+  /* keep the background preset + color picker in sync (before live-apply) */
+  els['p-bgcolor'].addEventListener('input', function () {
+    els['p-bgselect'].value = 'custom';
+  });
+  els['p-bgselect'].addEventListener('input', function () {
+    if (this.value !== 'custom' && this.value !== 'transparent') {
+      els['p-bgcolor'].value = this.value;
+    }
+  });
+
+  /* live-apply while editing for instant feedback */
+  ['p-template', 'p-fontsize', 'p-scale', 'p-ct-bg', 'p-ct-bgalpha', 'p-ct-text',
+   'p-ct-accent', 'p-ct-font', 'p-ct-radius', 'p-ct-gap', 'p-ct-blur', 'p-ct-shadow',
+   'p-bgselect', 'p-bgcolor'
+  ].forEach(function (id) {
+    els[id].addEventListener('input', function () {
+      readPanel();
+      applyTemplate(currentTemplate());
+      rescale();
+    });
+  });
+
+  /* ================= demo mode (?demo=1) ================= */
+  function startDemo() {
+    var names = ['AlexNight', 'PixelPete', 'LunaLive', 'ModMorgan', 'SubbySam'];
+    var msgs = [
+      'Hello chat! This overlay runs 100% locally in OBS',
+      'Kappa nice stream!',
+      'long messages wrap nicely no matter how long they get because everything scales with the source box size',
+      'PogChamp',
+      'testing 123',
+      '!command should be hidden if enabled'
+    ];
+    var i = 0;
+    function tick() {
+      var name = names[i % names.length];
+      var text = msgs[i % msgs.length];
+      var emoteAt = text.indexOf('Kappa');
+      addMessage({
+        'display-name': name,
+        login: name.toLowerCase(),
+        badges: i % 3 === 0 ? 'moderator/1' : (i % 3 === 1 ? 'subscriber/12' : ''),
+        color: '',
+        emotes: emoteAt >= 0 ? '25:' + emoteAt + '-' + (emoteAt + 4) : '',
+        id: 'demo-' + i,
+        'tmi-sent-ts': String(Date.now())
+      }, text);
+      i++;
+    }
+    tick(); // first sample message right away — never a blank window
+    if (state.sampleTimer) { clearInterval(state.sampleTimer); }
+    state.sampleTimer = setInterval(tick, 2200);
+  }
+
+  /* ================= init ================= */
+  window.__ttoDemo = startDemo; // used by ?demo=1 and handy for manual testing
+  window.__ttoQuery = function (qs) { // applies query params like the OBS plugin does
+    applyQueryOverrides(parseQuery(qs));
+    applyTemplate(currentTemplate());
+    rescale();
+  };
+  window.__ttoState = state; // read-only inspection for testing
+  function init() {
+    Promise.all([loadJSON('settings.json'), loadJSON('templates.json')]).then(function (res) {
+      var diskSettings = res[0];
+      var diskTemplates = res[1];
+
+      state.settings = clone(DEFAULT_SETTINGS);
+      if (diskSettings) {
+        if (diskSettings.channel != null) { state.settings.channel = diskSettings.channel; }
+        if (diskSettings.template != null) { state.settings.template = diskSettings.template; }
+        if (diskSettings.behavior) { shallowMerge(state.settings.behavior, diskSettings.behavior); }
+        if (diskSettings.customTemplate) { shallowMerge(state.settings.customTemplate, diskSettings.customTemplate); }
+      }
+
+      state.templates = (diskTemplates && diskTemplates.templates && diskTemplates.templates.length)
+        ? diskTemplates.templates
+        : clone(DEFAULT_TEMPLATES);
+
+      // memory overrides the JSON files
+      var mem = Memory.read();
+      if (mem) {
+        if (mem.channel != null) { state.settings.channel = mem.channel; }
+        if (mem.template != null) { state.settings.template = mem.template; }
+        if (mem.behavior) { shallowMerge(state.settings.behavior, mem.behavior); }
+        if (mem.customTemplate) { shallowMerge(state.settings.customTemplate, mem.customTemplate); }
+      }
+
+      // query params (OBS plugin properties) win when they changed since memory was saved
+      var qhash = window.location.search ? String(hashStr(window.location.search)) : '';
+      state.queryHash = qhash;
+      if (qhash && (!mem || String(mem.queryHash) !== qhash)) {
+        applyQueryOverrides(parseQuery(window.location.search));
+      }
+
+      applyTemplate(currentTemplate());
+      rescale();
+      buildTemplateOptions();
+
+      if (/[?&]demo=1/.test(window.location.search)) {
+        setStatus('Demo mode — previewing with fake messages.', true);
+        startDemo();
+      } else {
+        connect();
+      }
+
+      if (/[?&]panel=1/.test(window.location.search)) { openPanel(); }
+    });
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
