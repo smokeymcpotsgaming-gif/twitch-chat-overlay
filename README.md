@@ -62,6 +62,12 @@ request against `main`. Review it on GitHub, or merge from the command line:
 publish.bat merge <pr-number>
 ```
 
+## Changelog
+
+| Version | Highlights |
+|---|---|
+| v1.0.0 | Initial release — overlay, styles, Chrome launcher, OBS plugin, publisher |
+
 ## Security
 
 The GitHub token is **never stored in this repository**. The publisher reads it
