@@ -68,8 +68,9 @@ publish.bat merge <pr-number>
 
 | Version | Highlights |
 |---|---|
-| v1.0.0 | Initial release — overlay, styles, Chrome launcher, OBS plugin, publisher |
-| v1.0.2 | **OBS plugin fixes** — Properties now reach the page (local-file mode + generated settings page), `OBS_SOURCE_CUSTOM_DRAW` + `enum_active_sources` so the source renders instead of flooding `gs_effect_loop` and crashing OBS |
+| v1.0.0 | Initial release - overlay, styles, Chrome launcher, OBS plugin, publisher |
+| v1.0.2 | **OBS plugin fixes** - Properties now reach the page (local-file mode + generated settings page), `OBS_SOURCE_CUSTOM_DRAW` + `enum_active_sources` so the source renders instead of flooding `gs_effect_loop` and crashing OBS |
+| v1.0.3 | Prebuilt plugin DLL attached to the releases (x64, built against OBS 33.0.3) - copy into `C:\ProgramData\obs-studio\plugins\twitch-chat-overlay\` and set `OBS_PLUGINS_PATH` |
 
 ## Security
 
