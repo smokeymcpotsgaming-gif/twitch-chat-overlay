@@ -303,7 +303,25 @@ switch ($Command.ToLower()) {
         $head = Get-Head $full "main"
         $changes = Get-Changes (Get-LocalFiles) (Get-RemoteMap $full $head)
         if ($changes.Changed.Count -eq 0 -and $changes.Deleted.Count -eq 0) {
-            Write-Host "Nothing changed - nothing to upload."
+            # nothing to upload - but if this version has no release yet
+            # (e.g. right after merging a pull request), tag and release it
+            $exists = $true
+            try { $null = GH GET ("/repos/$full/releases/tags/v" + $ver) } catch { $exists = $false }
+            if ($exists) {
+                Write-Host "Nothing changed - nothing to upload."
+            } else {
+                if (-not $message) { $message = "v$ver" }
+                $rel = GH POST "/repos/$full/releases" @{
+                    tag_name         = "v$ver"
+                    target_commitish = $head.Sha
+                    name             = "v$ver"
+                    body             = ("v$ver - " + $message)
+                    draft            = $false
+                    prerelease       = $false
+                }
+                Write-Host ("Released v" + $ver + " (tagged current main)") -ForegroundColor Green
+                Write-Host ("Release page: " + $rel.html_url)
+            }
             exit 0
         }
 
