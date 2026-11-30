@@ -1431,25 +1431,28 @@
         if (mem.customTemplate) { shallowMerge(state.settings.customTemplate, mem.customTemplate); }
       }
 
-      // query params (OBS plugin properties) win when they changed since memory was saved
-      var qhash = window.location.search ? String(hashStr(window.location.search)) : '';
+      // query params (OBS plugin properties) win when they changed since memory was saved.
+      // The plugin injects __TTO_QUERY when it loads this file in obs-browser's local-file
+      // mode, where a query string is not available at all.
+      var qs = window.location.search || (window.__TTO_QUERY ? ("?" + window.__TTO_QUERY) : "");
+      var qhash = qs ? String(hashStr(qs)) : '';
       state.queryHash = qhash;
       if (qhash && (!mem || String(mem.queryHash) !== qhash)) {
-        applyQueryOverrides(parseQuery(window.location.search));
+        applyQueryOverrides(parseQuery(qs));
       }
 
       applyTemplate(currentTemplate());
       rescale();
       buildTemplateOptions();
 
-      if (/[?&]demo=1/.test(window.location.search)) {
-        setStatus('Demo mode — previewing with fake messages.', true);
+      if (/[?&]demo=1/.test(qs)) {
+        setStatus('Demo mode - previewing with fake messages.', true);
         startDemo();
       } else {
         connect();
       }
 
-      if (/[?&]panel=1/.test(window.location.search)) { openPanel(); }
+      if (/[?&]panel=1/.test(qs)) { openPanel(); }
     });
   }
 

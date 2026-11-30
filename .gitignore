@@ -2,6 +2,7 @@
 twitch-chat-overlay/window-size.txt
 twitch-chat-overlay/tto-chrome-profile/
 twitch-chat-overlay/chrome-profile/
+obs-twitch-chat-overlay/data/tto-settings-*.html
 
 # build output
 obs-twitch-chat-overlay/build/

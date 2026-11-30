@@ -28,7 +28,9 @@ Double-click **`twitch-chat-overlay/Twitch Chat Overlay.bat`**:
 In OBS you can also use it as a **Browser Source** (`overlay.html`, enable
 *Local file access*), or **Window Capture** the Chrome window with a chroma-key
 background. The plugin source needs a one-time build (see
-`obs-twitch-chat-overlay/README.md`).
+`obs-twitch-chat-overlay/README.md`); the built DLL can be installed per-user
+in `C:\ProgramData\obs-studio\plugins\twitch-chat-overlay\` — no Administrator
+rights needed.
 
 ## Publishing & versioning
 
@@ -67,6 +69,7 @@ publish.bat merge <pr-number>
 | Version | Highlights |
 |---|---|
 | v1.0.0 | Initial release — overlay, styles, Chrome launcher, OBS plugin, publisher |
+| v1.0.2 | **OBS plugin fixes** — Properties now reach the page (local-file mode + generated settings page), `OBS_SOURCE_CUSTOM_DRAW` + `enum_active_sources` so the source renders instead of flooding `gs_effect_loop` and crashing OBS |
 
 ## Security
 
