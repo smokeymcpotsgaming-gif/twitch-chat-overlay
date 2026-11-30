@@ -22,9 +22,23 @@ endif()
 
 add_library(twitch-chat-overlay MODULE src/plugin-main.c)
 target_link_libraries(twitch-chat-overlay PRIVATE ${LIBOBS_TARGET})
-# ShellExecuteW for the "open a chat window" button
+# ShellExecuteW / AssocQueryStringW for the "External Window" button
 if(WIN32)
   target_link_libraries(twitch-chat-overlay PRIVATE shell32 shlwapi)
+endif()
+
+# obs-frontend-api is optional: it gives the "OBS browser window" button
+# (obs_frontend_open_source_interaction). Without it that button reports that
+# the build lacks the API, and everything else works.
+find_package(obs-frontend-api CONFIG QUIET)
+if(TARGET obs-frontend-api)
+  target_link_libraries(twitch-chat-overlay PRIVATE obs-frontend-api)
+  target_compile_definitions(twitch-chat-overlay PRIVATE TTO_HAS_FRONTEND_API=1)
+elseif(TARGET obs::frontend-api)
+  target_link_libraries(twitch-chat-overlay PRIVATE obs::frontend-api)
+  target_compile_definitions(twitch-chat-overlay PRIVATE TTO_HAS_FRONTEND_API=1)
+else()
+  message(STATUS "obs-frontend-api not found - building without the OBS browser window button")
 endif()
 set_target_properties(twitch-chat-overlay PROPERTIES
   PREFIX ""

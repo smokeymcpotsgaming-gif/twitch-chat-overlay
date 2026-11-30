@@ -25,8 +25,9 @@ Sources → **+** → **Twitch Chat Overlay**:
 - Sub / raid / room notices toggles, mention highlighting
 - **Page background for chroma key** — Transparent / Chroma green / Chroma
   magenta / Custom color (for Window Capture workflows)
-- **External Window** — button that opens the same overlay in a browser window
-  (see *Streamer chat window*)
+- **OBS browser window** — dockable Interactions window inside OBS, and
+  **External Window** — the same overlay in a browser window (see
+  *Two chat windows for the streamer*)
 
 Settings are ordinary OBS scene-collection properties — they save and reload
 automatically. (The overlay's built-in `S` panel is still there too; its
@@ -55,6 +56,12 @@ So the plugin writes the settings **into the page**:
    wins over panel memory when it changed), so Properties changes apply, and a
    changed setting produces a new file name — a new URL — so obs-browser
    actually reloads instead of skipping the update.
+5. Nothing is rewritten when the hash is unchanged (`file_exists` short-circuit),
+   and property changes are **debounced**: the color pickers fire dozens of
+   `update()` calls during a single drag, so `tto_update()` queues the settings
+   and `tto_video_render()` applies them once the controls have been quiet for
+   400 ms. Each drag therefore reloads the page (and reconnects chat) once,
+   not dozens of times.
 
 Two source-level details matter for a source that only draws a child source:
 
@@ -66,24 +73,43 @@ Two source-level details matter for a source that only draws a child source:
   That is how libobs activates and ticks it; without it the CEF browser is
   never created and the source renders nothing.
 
-## Streamer chat window
+## Two chat windows for the streamer
 
-Sources → the overlay's **Properties** → **External Window**.
+Properties has two buttons, one per kind of window:
 
-The button regenerates the settings page from the source's current properties
-and opens it in the system's default browser. On Windows it uses
-`ShellExecuteW`, and falls back to `explorer.exe` when ShellExecute refuses
-(which it does inside OBS: its main thread COM setup makes `ShellExecuteW`
-fail) — the fallback resolves the `.html` file association through
-`CreateProcessW`, which needs neither ShellExecute nor COM. macOS uses `open`,
-Linux `xdg-open`. The streamer gets their own readable
-chat window — same channel, template, colors, badges and fade as the overlay
-on stream — without adding anything to the scene, and OBS does not have to be
-the viewer. It is a second view of the same anonymous chat connection, so it
-costs nothing extra: no login, no API key, no bot.
+### OBS browser window (dockable inside OBS)
 
-The window keeps the page's own features: press **S** for the settings panel,
-`panel=1` in the injected settings opens it on start.
+**Properties → OBS browser window** calls
+`obs_frontend_open_source_interaction()`, which opens OBS's **Interactions
+window** for this source. That window is an ordinary OBS dock: drop it on the
+left/right/bottom of the OBS window, tab it with the Scene Mixer or Stats
+docks, or drag it out / set **Floating** from its title-bar menu and keep it as
+a separate window on a second monitor. It renders the exact same obs-browser
+page the source is rendering, so it costs nothing extra and needs no scene
+item, and mouse and keyboard events in it reach the page (the source forwards
+them to the child browser source, which is also what makes
+*right-click the source → Interactions…* work).
+
+Needs **obs-frontend-api**: CMake links it and defines `TTO_HAS_FRONTEND_API`
+when it is found. Without it, the rest of the plugin works and this button
+only logs that the build lacks the API.
+
+### External Window (a real browser window)
+
+**Properties → External Window** regenerates the settings page from the
+source's current properties and opens it in the browser registered for
+`.html`, as its own window: `ShellExecuteW` with the path, then with the
+`file://` URL, and — because `ShellExecuteW` refuses inside OBS (`SE_ERR_FNF`)
+— `AssocQueryStringW` to find the handler and start it with `-new-window`
+(`--new-window` for Chrome/Edge), or its registered open command with `%1`
+substituted for any other handler. macOS uses `open`, Linux `xdg-open`.
+`explorer.exe` is deliberately not used: `explorer.exe <path>` selects the file
+in a File Explorer window instead of opening it.
+
+The streamer gets their own readable chat — same channel, template, colors,
+badges and fade as the overlay on stream — from the same anonymous
+connection: no login, no API key, no bot. Press **S** in that window for the
+page's own settings panel.
 
 ## Requirements
 

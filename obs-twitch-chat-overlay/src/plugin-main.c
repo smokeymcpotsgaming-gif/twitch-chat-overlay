@@ -22,6 +22,13 @@
 
 #include <ctype.h>
 
+/* obs-frontend-api is optional: it is what lets a plugin ask OBS to open the
+   source's own browser window (the Interactions window). CMake links it when
+   the package is found and defines TTO_HAS_FRONTEND_API. */
+#if defined(TTO_HAS_FRONTEND_API)
+#include <obs-frontend-api.h>
+#endif
+
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("twitch-chat-overlay", "en-US")
 
@@ -35,9 +42,17 @@ struct tto_source {
 	obs_source_t *child;
 	uint32_t cx;
 	uint32_t cy;
-	char page[1400]; /* generated local page holding the current settings */
+	char page[1400];     /* generated local page holding the current settings */
+	uint32_t page_hash;  /* hash of the settings baked into page */
 	bool local_page;
+	obs_data_t *pending;   /* settings waiting for the debounce window */
+	int64_t pending_ns;
 };
+
+/* forward declarations used by the Properties buttons */
+static void apply_child_settings(obs_data_t *child_settings, obs_data_t *s,
+				 struct tto_source *ctx);
+static void flush_pending(struct tto_source *ctx);
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -183,8 +198,22 @@ static uint32_t hash_params(const char *s)
 	return h;
 }
 
-static bool write_settings_page(const char *params, char *dst, size_t dst_size)
+static bool file_exists(const char *path)
 {
+	FILE *f = os_fopen(path, "rb");
+	if (!f)
+		return false;
+	fclose(f);
+	return true;
+}
+
+static bool write_settings_page(const char *params, char *dst, size_t dst_size,
+				uint32_t *hash_out)
+{
+	uint32_t h = hash_params(params);
+	if (hash_out)
+		*hash_out = h;
+
 	char *template = obs_module_file("overlay.html");
 	if (!template) {
 		blog(LOG_ERROR,
@@ -206,6 +235,20 @@ static bool write_settings_page(const char *params, char *dst, size_t dst_size)
 		return false;
 	}
 	*slash = 0;
+
+	/* the file name is the hash, so identical settings land on the same
+	   file: reuse it instead of rewriting (and re-reading the template) */
+#ifdef _WIN32
+	snprintf(dst, dst_size, "%s\\%s%08lx.html", dir, GENERATED_PAGE_PREFIX,
+		 (unsigned long)h);
+#else
+	snprintf(dst, dst_size, "%s/%s%08lx.html", dir, GENERATED_PAGE_PREFIX,
+		 (unsigned long)h);
+#endif
+	if (file_exists(dst)) {
+		bfree(template);
+		return true;
+	}
 
 	FILE *in = os_fopen(template, "rb");
 	bfree(template);
@@ -230,15 +273,6 @@ static bool write_settings_page(const char *params, char *dst, size_t dst_size)
 	char inject[3200];
 	snprintf(inject, sizeof(inject),
 		 "<script>window.__TTO_QUERY=\"%s\";</script>", params);
-
-	uint32_t h = hash_params(inject);
-#ifdef _WIN32
-	snprintf(dst, dst_size, "%s\\%s%08lx.html", dir, GENERATED_PAGE_PREFIX,
-		 (unsigned long)h);
-#else
-	snprintf(dst, dst_size, "%s/%s%08lx.html", dir, GENERATED_PAGE_PREFIX,
-		 (unsigned long)h);
-#endif
 
 	/* inject right after <head> so the value exists before the page script runs */
 	char *head = strstr(buf, "<head>");
@@ -475,12 +509,14 @@ static bool tto_open_window_button(obs_properties_t *props,
 	if (!s)
 		return false;
 
+	flush_pending(ctx);
+
 	char params[3000];
 	build_params(params, sizeof(params), s);
 	obs_data_release(s);
 
 	char page[1400];
-	if (!write_settings_page(params, page, sizeof(page)))
+	if (!write_settings_page(params, page, sizeof(page), NULL))
 		return true;
 
 	ctx->local_page = true;
@@ -492,15 +528,56 @@ static bool tto_open_window_button(obs_properties_t *props,
 	return true; /* true = reload the properties dialog */
 }
 
+/* Properties button: open the source's browser window *inside* OBS - the
+   Interactions window. It shows the same page obs-browser is already rendering
+   for this source, so no external browser is launched. The window docks in OBS
+   (Interactions) and can be floated as its own window from its title bar.
+   Needs obs-frontend-api; CMake defines TTO_HAS_FRONTEND_API when it is found. */
+static bool tto_open_obs_window_button(obs_properties_t *props,
+				       obs_property_t *property, void *data)
+{
+	struct tto_source *ctx = data;
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+
+#if defined(TTO_HAS_FRONTEND_API)
+	/* apply any queued property changes, then show the same page the
+	   source is rendering */
+	flush_pending(ctx);
+
+	obs_data_t *s = obs_source_get_settings(ctx->source);
+	if (s) {
+		obs_data_t *cs = obs_data_create();
+		apply_child_settings(cs, s, ctx);
+		if (ctx->child)
+			obs_source_update(ctx->child, cs);
+		obs_data_release(cs);
+		obs_data_release(s);
+	}
+
+	obs_frontend_open_source_interaction(ctx->source);
+	blog(LOG_INFO,
+	     "[twitch-chat-overlay] opened the OBS browser window for '%s'",
+	     obs_source_get_name(ctx->source));
+#else
+	blog(LOG_WARNING,
+	     "[twitch-chat-overlay] this build has no obs-frontend-api, so the "
+	     "OBS browser window button is not available (see CMakeLists.txt)");
+#endif
+	return true;
+}
+
 static void apply_child_settings(obs_data_t *child_settings, obs_data_t *s,
 				 struct tto_source *ctx)
 {
 	char params[3000];
 	build_params(params, sizeof(params), s);
 
+	uint32_t h = 0;
 	char page[1400];
-	if (write_settings_page(params, page, sizeof(page))) {
+	if (write_settings_page(params, page, sizeof(page), &h)) {
 		ctx->local_page = true;
+		ctx->page_hash = h;
 		snprintf(ctx->page, sizeof(ctx->page), "%s", page);
 
 		obs_data_set_bool(child_settings, "is_local_file", true);
@@ -569,6 +646,8 @@ static void tto_destroy(void *data)
 		obs_source_remove_active_child(ctx->source, ctx->child);
 		obs_source_release(ctx->child);
 	}
+	if (ctx->pending)
+		obs_data_release(ctx->pending);
 	bfree(ctx);
 }
 
@@ -581,10 +660,18 @@ static void tto_update(void *data, obs_data_t *settings)
 	if (!ctx->child)
 		return;
 
-	obs_data_t *child_settings = obs_data_create();
-	apply_child_settings(child_settings, settings, ctx);
-	obs_source_update(ctx->child, child_settings);
-	obs_data_release(child_settings);
+	/* The Properties controls fire update() on every tick (the color pickers
+	   fire dozens of times during one drag), and every applied change means a
+	   new settings page, a new URL and a full page reload - which also drops
+	   and re-establishes the chat connection. Collect the settings instead,
+	   and apply them once the controls have been quiet for TTO_DEBOUNCE_MS:
+	   tto_video_render() applies them (the source renders continuously), and
+	   the two buttons flush them immediately. */
+	if (ctx->pending)
+		obs_data_release(ctx->pending);
+	ctx->pending = settings;
+	obs_data_addref(settings);
+	ctx->pending_ns = os_gettime_ns();
 }
 
 static uint32_t tto_get_width(void *data)
@@ -599,12 +686,39 @@ static uint32_t tto_get_height(void *data)
 	return ctx->cy;
 }
 
+/* Settings changes are collected in tto_update and applied once the controls
+   stop firing, so dragging a color picker reloads the page once - not dozens
+   of times, each reload restarting the chat connection. */
+#define TTO_DEBOUNCE_MS 400
+
+static void flush_pending(struct tto_source *ctx)
+{
+	if (!ctx->pending)
+		return;
+
+	if (ctx->child) {
+		obs_data_t *cs = obs_data_create();
+		apply_child_settings(cs, ctx->pending, ctx);
+		obs_source_update(ctx->child, cs);
+		obs_data_release(cs);
+	}
+
+	obs_data_release(ctx->pending);
+	ctx->pending = NULL;
+}
+
 static void tto_video_render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
 	struct tto_source *ctx = data;
-	if (ctx->child)
-		obs_source_video_render(ctx->child);
+	if (!ctx->child)
+		return;
+
+	if (ctx->pending &&
+	    os_gettime_ns() - ctx->pending_ns >= (int64_t)TTO_DEBOUNCE_MS * 1000000)
+		flush_pending(ctx);
+
+	obs_source_video_render(ctx->child);
 }
 
 /* obs-browser throttles a browser source that is not "showing". A proxy source
@@ -613,6 +727,7 @@ static void tto_video_render(void *data, gs_effect_t *effect)
 static void tto_show(void *data)
 {
 	struct tto_source *ctx = data;
+	flush_pending(ctx);
 	if (ctx->child)
 		obs_source_inc_showing(ctx->child);
 }
@@ -728,6 +843,12 @@ static obs_properties_t *tto_properties(void *data)
 		tto_open_window_button);
 	obs_property_set_long_description(win_btn,
 					  obs_module_text("OpenChatWindowHelp"));
+
+	obs_property_t *obs_btn = obs_properties_add_button(
+		props, "open_obs_window", obs_module_text("OpenObsWindow"),
+		tto_open_obs_window_button);
+	obs_property_set_long_description(obs_btn,
+					  obs_module_text("OpenObsWindowHelp"));
 
 	obs_property_t *p = obs_properties_add_list(
 		props, "template", obs_module_text("Template"),
