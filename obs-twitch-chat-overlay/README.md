@@ -25,6 +25,8 @@ Sources → **+** → **Twitch Chat Overlay**:
 - Sub / raid / room notices toggles, mention highlighting
 - **Page background for chroma key** — Transparent / Chroma green / Chroma
   magenta / Custom color (for Window Capture workflows)
+- **Open a chat window for the streamer** — button that opens the same overlay
+  in a browser window (see *Streamer chat window*)
 
 Settings are ordinary OBS scene-collection properties — they save and reload
 automatically. (The overlay's built-in `S` panel is still there too; its
@@ -63,6 +65,21 @@ Two source-level details matter for a source that only draws a child source:
 - The source must implement **`enum_active_sources`** and report the child.
   That is how libobs activates and ticks it; without it the CEF browser is
   never created and the source renders nothing.
+
+## Streamer chat window
+
+Sources → the overlay's **Properties** → **Open a chat window for the streamer**.
+
+The button regenerates the settings page from the source's current properties
+and opens it in the system's default browser (`ShellExecuteW` on Windows,
+`open` / `xdg-open` on macOS / Linux). The streamer gets their own readable
+chat window — same channel, template, colors, badges and fade as the overlay
+on stream — without adding anything to the scene, and OBS does not have to be
+the viewer. It is a second view of the same anonymous chat connection, so it
+costs nothing extra: no login, no API key, no bot.
+
+The window keeps the page's own features: press **S** for the settings panel,
+`panel=1` in the injected settings opens it on start.
 
 ## Requirements
 

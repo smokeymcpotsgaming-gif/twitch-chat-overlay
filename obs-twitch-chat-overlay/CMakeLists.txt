@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(twitch-chat-overlay VERSION 1.0.0 LANGUAGES C)
+project(twitch-chat-overlay VERSION 1.0.3 LANGUAGES C)
 
 # ---------------------------------------------------------------------------
 # Locate libobs.
@@ -22,6 +22,10 @@ endif()
 
 add_library(twitch-chat-overlay MODULE src/plugin-main.c)
 target_link_libraries(twitch-chat-overlay PRIVATE ${LIBOBS_TARGET})
+# ShellExecuteW for the "open a chat window" button
+if(WIN32)
+  target_link_libraries(twitch-chat-overlay PRIVATE shell32)
+endif()
 set_target_properties(twitch-chat-overlay PROPERTIES
   PREFIX ""
   OUTPUT_NAME "twitch-chat-overlay")

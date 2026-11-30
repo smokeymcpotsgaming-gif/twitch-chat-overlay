@@ -14,6 +14,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("twitch-chat-overlay", "en-US")
 
@@ -299,6 +304,78 @@ static bool write_settings_page(const char *params, char *dst, size_t dst_size)
 	return true;
 }
 
+/* Turns a local path into a file:// URL a browser accepts. */
+static void to_file_url(char *dst, size_t cap, const char *path)
+{
+	char norm[1400];
+	size_t j = 0;
+	for (size_t i = 0; path[i] && j + 1 < sizeof(norm); i++)
+		norm[j++] = path[i] == '\\' ? '/' : path[i];
+	norm[j] = 0;
+
+	char enc[2600];
+	url_encode(norm, enc, sizeof(enc), true);
+	snprintf(dst, cap, "file:///%s", enc);
+}
+
+/* Opens the overlay in a window outside OBS - the streamer's own chat viewer.
+   It is the same generated page the source renders, so the window shows the
+   same channel, template, colors, badges and fade as the stream overlay. */
+static bool open_chat_window(const char *page_path)
+{
+	char url[3000];
+	to_file_url(url, sizeof(url), page_path);
+	if (!url[0])
+		return false;
+
+#ifdef _WIN32
+	WCHAR wurl[3000];
+	if (MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 3000) <= 0)
+		return false;
+	HINSTANCE h = ShellExecuteW(NULL, L"open", wurl, NULL, NULL,
+				    SW_SHOWNORMAL);
+	return (INT_PTR) h > 32;
+#elif defined(__APPLE__)
+	char cmd[3100];
+	snprintf(cmd, sizeof(cmd), "open '%s'", url);
+	return system(cmd) == 0;
+#else
+	char cmd[3100];
+	snprintf(cmd, sizeof(cmd), "xdg-open '%s' >/dev/null 2>&1", url);
+	return system(cmd) == 0;
+#endif
+}
+
+/* Properties button: regenerate the settings page from the source's current
+   settings, then open it in a browser window. */
+static bool tto_open_window_button(obs_properties_t *props,
+				   obs_property_t *property, void *data)
+{
+	struct tto_source *ctx = data;
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+
+	obs_data_t *s = obs_source_get_settings(ctx->source);
+	if (!s)
+		return false;
+
+	char params[3000];
+	build_params(params, sizeof(params), s);
+	obs_data_release(s);
+
+	char page[1400];
+	if (!write_settings_page(params, page, sizeof(page)))
+		return true;
+
+	ctx->local_page = true;
+	snprintf(ctx->page, sizeof(ctx->page), "%s", page);
+
+	bool opened = open_chat_window(page);
+	blog(LOG_INFO, "[twitch-chat-overlay] streamer window %s: %s",
+	     opened ? "opened" : "failed to open", page);
+	return true; /* true = reload the properties dialog */
+}
+
 static void apply_child_settings(obs_data_t *child_settings, obs_data_t *s,
 				 struct tto_source *ctx)
 {
@@ -530,6 +607,12 @@ static obs_properties_t *tto_properties(void *data)
 	obs_properties_add_text(props, "channel",
 				obs_module_text("Channel"), OBS_TEXT_DEFAULT);
 
+	obs_property_t *win_btn = obs_properties_add_button(
+		props, "open_chat_window", obs_module_text("OpenChatWindow"),
+		tto_open_window_button);
+	obs_property_set_description(win_btn,
+				     obs_module_text("OpenChatWindowHelp"));
+
 	obs_property_t *p = obs_properties_add_list(
 		props, "template", obs_module_text("Template"),
 		OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
@@ -664,6 +747,6 @@ bool obs_module_load(void)
 	info.key_click = tto_key_click;
 
 	obs_register_source(&info);
-	blog(LOG_INFO, "[twitch-chat-overlay] plugin loaded (v1.0.2)");
+	blog(LOG_INFO, "[twitch-chat-overlay] plugin loaded (v1.0.3)");
 	return true;
 }

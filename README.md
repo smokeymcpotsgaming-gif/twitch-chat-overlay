@@ -70,6 +70,7 @@ publish.bat merge <pr-number>
 |---|---|
 | v1.0.0 | Initial release — overlay, styles, Chrome launcher, OBS plugin, publisher |
 | v1.0.2 | **OBS plugin fixes** — Properties now reach the page (local-file mode + generated settings page), `OBS_SOURCE_CUSTOM_DRAW` + `enum_active_sources` so the source renders instead of flooding `gs_effect_loop` and crashing OBS |
+| v1.0.3 | **Streamer chat window** — a Properties button opens the overlay in a browser window with the source's current settings, for reading your own chat off-scene |
 
 ## Security
 
