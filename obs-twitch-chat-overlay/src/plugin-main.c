@@ -17,7 +17,10 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #endif
+
+#include <ctype.h>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("twitch-chat-overlay", "en-US")
@@ -321,6 +324,119 @@ static void to_file_url(char *dst, size_t cap, const char *path)
 /* Opens the overlay in a window outside OBS - the streamer's own chat viewer.
    It is the same generated page the source renders, so the window shows the
    same channel, template, colors, badges and fade as the stream overlay. */
+#ifdef _WIN32
+/* Runs a command line and reports whether the process started. */
+static bool launch_command(const wchar_t *cmd_line)
+{
+	wchar_t buf[4200];
+	wcsncpy_s(buf, 4200, cmd_line, _TRUNCATE);
+
+	STARTUPINFOW si = {0};
+	si.cb = sizeof(si);
+	PROCESS_INFORMATION pi = {0};
+
+	if (!CreateProcessW(NULL, buf, NULL, NULL, FALSE, 0, NULL, NULL, &si,
+			    &pi)) {
+		blog(LOG_ERROR,
+		     "[twitch-chat-overlay] launch failed (%lu): %S",
+		     GetLastError(), cmd_line);
+		return false;
+	}
+
+	WaitForSingleObject(pi.hProcess, 3000);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	blog(LOG_INFO, "[twitch-chat-overlay] launched: %S", cmd_line);
+	return true;
+}
+
+/* Builds a command line that opens the page in the browser registered for
+   .html, as its own window: firefox -new-window <url>,
+   chrome/edge --new-window <url>, and for anything else the registered
+   open command with %1 replaced. */
+static bool browser_command(wchar_t *cmd, size_t cap, const wchar_t *url)
+{
+	wchar_t exe[1024];
+	DWORD len = 1024;
+	if (AssocQueryStringW(ASSOCF_INIT_DEFAULTTOSTAR, ASSOCSTR_EXECUTABLE,
+			      L".html", NULL, exe, &len) != S_OK) {
+		blog(LOG_WARNING, "[twitch-chat-overlay] no .html handler found");
+		return false;
+	}
+
+	wchar_t base[260];
+	wcsncpy_s(base, 260, exe, _TRUNCATE);
+	wchar_t *slash = wcsrchr(base, L'\\');
+	if (slash)
+		wcsncpy_s(base, 260, slash + 1, _TRUNCATE);
+	for (wchar_t *c = base; *c; c++)
+		*c = (wchar_t) tolower(*c);
+
+	bool firefox = wcsstr(base, L"firefox") != NULL;
+	bool chromium = wcsstr(base, L"chrome") != NULL ||
+			wcsstr(base, L"msedge") != NULL ||
+			wcsstr(base, L"edge") != NULL;
+
+	if (firefox || chromium) {
+		_snwprintf(cmd, cap, L"\"%s\" %s \"%s\"", exe,
+			   firefox ? L"-new-window" : L"--new-window", url);
+		return true;
+	}
+
+	wchar_t tmpl[2048];
+	DWORD tlen = 2048;
+	if (AssocQueryStringW(ASSOCF_INIT_DEFAULTTOSTAR, ASSOCSTR_COMMAND,
+			      L".html", L"open", tmpl, &tlen) == S_OK) {
+		/* %1 (also %2, %l, %u forms) is the document the handler opens */
+		wchar_t *slot = wcsstr(tmpl, L"%1");
+		if (!slot)
+			slot = wcsstr(tmpl, L"%2");
+		if (slot) {
+			wchar_t head[2048];
+			size_t head_len = (size_t)(slot - tmpl);
+			wcsncpy_s(head, 2048, tmpl, head_len);
+			const wchar_t *tail = slot + 2;
+			_snwprintf(cmd, cap, L"%s\"%s\"%s", head, url, tail);
+			return true;
+		}
+		_snwprintf(cmd, cap, L"%s \"%s\"", tmpl, url);
+		return true;
+	}
+
+	_snwprintf(cmd, cap, L"\"%s\" \"%s\"", exe, url);
+	return true;
+}
+
+static bool win_open(const wchar_t *wurl, const wchar_t *wpath)
+{
+	/* 1. the document form (what double-clicking the .html does) */
+	INT_PTR r = (INT_PTR) ShellExecuteW(NULL, L"open", wpath, NULL, NULL,
+					   SW_SHOWNORMAL);
+	blog(LOG_INFO, "[twitch-chat-overlay] ShellExecuteW(path) -> %lld",
+	     (long long) r);
+	if (r > 32)
+		return true;
+
+	/* 2. the file:// URL form */
+	r = (INT_PTR) ShellExecuteW(NULL, L"open", wurl, NULL, NULL,
+				    SW_SHOWNORMAL);
+	blog(LOG_INFO, "[twitch-chat-overlay] ShellExecuteW(url) -> %lld",
+	     (long long) r);
+	if (r > 32)
+		return true;
+
+	/* 3. inside OBS, ShellExecute can refuse (SE_ERR_FNF), so start the
+	   registered browser directly. Note explorer.exe is NOT a usable
+	   fallback: explorer.exe <path> selects the file in a File Explorer
+	   window instead of opening it. */
+	wchar_t cmd[4200];
+	if (browser_command(cmd, 4200, wurl))
+		return launch_command(cmd);
+
+	return false;
+}
+#endif
+
 static bool open_chat_window(const char *page_path)
 {
 	char url[3000];
@@ -329,12 +445,12 @@ static bool open_chat_window(const char *page_path)
 		return false;
 
 #ifdef _WIN32
-	WCHAR wurl[3000];
+	WCHAR wurl[3000], wpath[1500];
 	if (MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 3000) <= 0)
 		return false;
-	HINSTANCE h = ShellExecuteW(NULL, L"open", wurl, NULL, NULL,
-				    SW_SHOWNORMAL);
-	return (INT_PTR) h > 32;
+	if (MultiByteToWideChar(CP_UTF8, 0, page_path, -1, wpath, 1500) <= 0)
+		return false;
+	return win_open(wurl, wpath);
 #elif defined(__APPLE__)
 	char cmd[3100];
 	snprintf(cmd, sizeof(cmd), "open '%s'", url);
@@ -610,8 +726,8 @@ static obs_properties_t *tto_properties(void *data)
 	obs_property_t *win_btn = obs_properties_add_button(
 		props, "open_chat_window", obs_module_text("OpenChatWindow"),
 		tto_open_window_button);
-	obs_property_set_description(win_btn,
-				     obs_module_text("OpenChatWindowHelp"));
+	obs_property_set_long_description(win_btn,
+					  obs_module_text("OpenChatWindowHelp"));
 
 	obs_property_t *p = obs_properties_add_list(
 		props, "template", obs_module_text("Template"),

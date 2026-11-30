@@ -24,7 +24,7 @@ add_library(twitch-chat-overlay MODULE src/plugin-main.c)
 target_link_libraries(twitch-chat-overlay PRIVATE ${LIBOBS_TARGET})
 # ShellExecuteW for the "open a chat window" button
 if(WIN32)
-  target_link_libraries(twitch-chat-overlay PRIVATE shell32)
+  target_link_libraries(twitch-chat-overlay PRIVATE shell32 shlwapi)
 endif()
 set_target_properties(twitch-chat-overlay PROPERTIES
   PREFIX ""
