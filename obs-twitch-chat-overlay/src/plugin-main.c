@@ -9,6 +9,7 @@
 #include <obs-module.h>
 #include <obs.h>
 #include <util/base.h>
+#include <util/platform.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -26,6 +27,8 @@ struct tto_source {
 	obs_source_t *child;
 	uint32_t cx;
 	uint32_t cy;
+	char page[1400]; /* generated local page holding the current settings */
+	bool local_page;
 };
 
 /* ---------------------------------------------------------------- helpers */
@@ -57,28 +60,10 @@ static void url_encode(const char *src, char *dst, size_t dst_size,
 	dst[o] = 0;
 }
 
-/* Builds "file:///C:/.../overlay.html?<params>" from the plugin settings. */
-static void build_page_url(char *dst, size_t dst_size, obs_data_t *s)
+/* Builds the parameter string for the overlay from the plugin settings. */
+static void build_params(char *dst, size_t dst_size, obs_data_t *s)
 {
-	char *path = obs_module_file("overlay.html");
-	if (!path) {
-		blog(LOG_ERROR,
-		     "[twitch-chat-overlay] data/overlay.html not found — "
-		     "is the data folder installed next to the plugin?");
-		dst[0] = 0;
-		return;
-	}
-
-	/* normalize backslashes so the URL is well-formed */
-	char norm[1024];
-	size_t j = 0;
-	for (size_t i = 0; path[i] && j + 1 < sizeof(norm); i++)
-		norm[j++] = path[i] == '\\' ? '/' : path[i];
-	norm[j] = 0;
-	bfree(path);
-
-	char enc_path[1400], channel[300], mention[300], font[512];
-	url_encode(norm, enc_path, sizeof(enc_path), true);
+	char channel[300], mention[300], font[512];
 	url_encode(obs_data_get_string(s, "channel"), channel, sizeof(channel),
 		   false);
 	url_encode(obs_data_get_string(s, "highlight_mention"), mention,
@@ -89,7 +74,6 @@ static void build_page_url(char *dst, size_t dst_size, obs_data_t *s)
 	uint32_t txt = (uint32_t)obs_data_get_int(s, "ct_text");
 	uint32_t acc = (uint32_t)obs_data_get_int(s, "ct_accent");
 
-	/* page background for chroma keying: transparent, a preset hex, or custom */
 	const char *bg_mode = obs_data_get_string(s, "page_bg_mode");
 	char pagebg[16];
 	if (strcmp(bg_mode, "custom") == 0) {
@@ -103,13 +87,13 @@ static void build_page_url(char *dst, size_t dst_size, obs_data_t *s)
 	}
 
 	snprintf(dst, dst_size,
-		 "file:///%s?channel=%s&template=%s&max=%d&fade=%d"
+		 "channel=%s&template=%s&max=%d&fade=%d"
 		 "&scale=%s&fontsize=%d&badges=%d&timestamps=%d"
 		 "&usercolors=%d&hidecmd=%d&subs=%d&raids=%d&notices=%d"
 		 "&mention=%s&ctbg=%%23%02x%02x%02x&ctbgalpha=%d"
 		 "&cttext=%%23%02x%02x%02x&ctaccent=%%23%02x%02x%02x"
 		 "&ctfont=%s&ctradius=%d&ctgap=%d&ctblur=%d&ctshadow=%d&pagebg=%s",
-		 enc_path, channel, obs_data_get_string(s, "template"),
+		 channel, obs_data_get_string(s, "template"),
 		 (int)obs_data_get_int(s, "max_messages"),
 		 (int)obs_data_get_int(s, "fade"),
 		 obs_data_get_string(s, "scale"),
@@ -121,26 +105,228 @@ static void build_page_url(char *dst, size_t dst_size, obs_data_t *s)
 		 obs_data_get_bool(s, "show_subs") ? 1 : 0,
 		 obs_data_get_bool(s, "show_raids") ? 1 : 0,
 		 obs_data_get_bool(s, "show_notices") ? 1 : 0,
-		 mention,
-		 bg & 0xff, (bg >> 8) & 0xff, (bg >> 16) & 0xff,
+		 mention, bg & 0xff, (bg >> 8) & 0xff, (bg >> 16) & 0xff,
 		 (int)obs_data_get_int(s, "ct_bg_alpha"),
 		 txt & 0xff, (txt >> 8) & 0xff, (txt >> 16) & 0xff,
 		 acc & 0xff, (acc >> 8) & 0xff, (acc >> 16) & 0xff,
-		 font, (int)obs_data_get_int(s, "ct_radius"),
+		 font,
+		 (int)obs_data_get_int(s, "ct_radius"),
 		 (int)obs_data_get_int(s, "ct_gap"),
 		 (int)obs_data_get_int(s, "ct_blur"),
 		 obs_data_get_bool(s, "ct_shadow") ? 1 : 0,
 		 pagebg);
 }
 
+/* Builds "file:///C:/.../overlay.html?<params>" from the plugin settings.
+   Kept for reference: Chromium drops the query string on file:// URLs, so this
+   form delivers no settings to the page - see write_settings_page() below. */
+static void build_page_url(char *dst, size_t dst_size, obs_data_t *s)
+{
+	char *path = obs_module_file("overlay.html");
+	if (!path) {
+		blog(LOG_ERROR,
+		     "[twitch-chat-overlay] data/overlay.html not found - "
+		     "is the data folder installed next to the plugin?");
+		dst[0] = 0;
+		return;
+	}
+
+	/* normalize backslashes so the URL is well-formed */
+	char norm[1024];
+	size_t j = 0;
+	for (size_t i = 0; path[i] && j + 1 < sizeof(norm); i++)
+		norm[j++] = path[i] == '\\' ? '/' : path[i];
+	norm[j] = 0;
+	bfree(path);
+
+	char enc_path[1400];
+	url_encode(norm, enc_path, sizeof(enc_path), true);
+
+	char params[2048];
+	build_params(params, sizeof(params), s);
+	snprintf(dst, dst_size, "file:///%s?%s", enc_path, params);
+}
+
+/* ------------------------------------------------- settings -> local page
+ *
+ * obs-browser loads local pages in "local file" mode (is_local_file +
+ * local_file) and serves them from its own http://absolute/ origin. A query
+ * string is not part of that scheme, and Chromium also drops the query
+ * string on file:// URLs, so "overlay.html?channel=x&..." reaches the page
+ * with an EMPTY query: every property set in the Properties dialog is
+ * silently ignored and the page falls back to its saved memory.
+ *
+ * The settings are therefore injected into a generated copy of the bundled
+ * page: overlay.html gains a window.__TTO_QUERY string, and the page uses it
+ * exactly like a query string (see the boot code in data/overlay.html).
+ * The generated file name carries a hash of the settings, because
+ * obs-browser compares URLs and skips reloading when the URL is unchanged —
+ * a new hash means a new URL means a real reload.
+ */
+#define GENERATED_PAGE_PREFIX "tto-settings-"
+
+static uint32_t hash_params(const char *s)
+{
+	uint32_t h = 2166136261u;
+	for (; *s; s++) {
+		h ^= (unsigned char)*s;
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static bool write_settings_page(const char *params, char *dst, size_t dst_size)
+{
+	char *template = obs_module_file("overlay.html");
+	if (!template) {
+		blog(LOG_ERROR,
+		     "[twitch-chat-overlay] data/overlay.html not found - "
+		     "is the data folder installed next to the plugin?");
+		return false;
+	}
+
+	/* write next to the bundled page: that folder exists and is writable
+	   for a per-user plugin install */
+	char dir[1024];
+	snprintf(dir, sizeof(dir), "%s", template);
+	char *slash = strrchr(dir, '/');
+	char *bslash = strrchr(dir, '\\');
+	if (bslash && (!slash || bslash > slash))
+		slash = bslash;
+	if (!slash) {
+		bfree(template);
+		return false;
+	}
+	*slash = 0;
+
+	FILE *in = os_fopen(template, "rb");
+	bfree(template);
+	if (!in)
+		return false;
+
+	fseek(in, 0, SEEK_END);
+	long size = ftell(in);
+	fseek(in, 0, SEEK_SET);
+	if (size <= 0 || size > 8 * 1024 * 1024) {
+		fclose(in);
+		return false;
+	}
+
+	char *buf = bmalloc((size_t)size + 1);
+	size_t read = fread(buf, 1, (size_t)size, in);
+	fclose(in);
+	buf[read] = 0;
+
+	/* url_encode() has already escaped quotes and backslashes, so the
+	   parameter string is safe inside a JS string literal */
+	char inject[3200];
+	snprintf(inject, sizeof(inject),
+		 "<script>window.__TTO_QUERY=\"%s\";</script>", params);
+
+	uint32_t h = hash_params(inject);
+#ifdef _WIN32
+	snprintf(dst, dst_size, "%s\\%s%08lx.html", dir, GENERATED_PAGE_PREFIX,
+		 (unsigned long)h);
+#else
+	snprintf(dst, dst_size, "%s/%s%08lx.html", dir, GENERATED_PAGE_PREFIX,
+		 (unsigned long)h);
+#endif
+
+	/* inject right after <head> so the value exists before the page script runs */
+	char *head = strstr(buf, "<head>");
+	char *out = NULL;
+	size_t out_len = read;
+	if (head) {
+		size_t pre = (size_t)(head - buf) + 6;
+		size_t inj = strlen(inject);
+		out = bmalloc(read + inj + 1);
+		memcpy(out, buf, pre);
+		memcpy(out + pre, inject, inj);
+		memcpy(out + pre + inj, buf + pre, read - pre);
+		out_len = read + inj;
+		out[out_len] = 0;
+	}
+
+	bool ok = false;
+	FILE *fp = os_fopen(dst, "wb");
+	if (fp) {
+		ok = fwrite(out ? out : buf, 1, out_len, fp) == out_len;
+		fclose(fp);
+	}
+	if (!ok)
+		blog(LOG_ERROR,
+		     "[twitch-chat-overlay] cannot write the generated settings "
+		     "page: %s",
+		     dst);
+
+	if (out)
+		bfree(out);
+	bfree(buf);
+
+	if (!ok)
+		return false;
+
+	/* every settings change creates a new hashed file, so clear out the
+	   older generated pages and keep only the one in use */
+	char current[80];
+	snprintf(current, sizeof(current), "%s%08lx.html", GENERATED_PAGE_PREFIX,
+		 (unsigned long)h);
+	os_dir_t *d = os_opendir(dir);
+	if (d) {
+		struct os_dirent *ent;
+		while ((ent = os_readdir(d)) != NULL) {
+			if (ent->directory)
+				continue;
+			if (strncmp(ent->d_name, GENERATED_PAGE_PREFIX,
+				    strlen(GENERATED_PAGE_PREFIX)) != 0)
+				continue;
+			if (strcmp(ent->d_name, current) == 0)
+				continue;
+			char victim[1400];
+#ifdef _WIN32
+			snprintf(victim, sizeof(victim), "%s\\%s", dir,
+				 ent->d_name);
+#else
+			snprintf(victim, sizeof(victim), "%s/%s", dir,
+				 ent->d_name);
+#endif
+			os_unlink(victim);
+		}
+		os_closedir(d);
+	}
+
+	blog(LOG_INFO, "[twitch-chat-overlay] settings page: %s", dst);
+	return true;
+}
+
 static void apply_child_settings(obs_data_t *child_settings, obs_data_t *s,
 				 struct tto_source *ctx)
 {
-	char url[4096];
-	build_page_url(url, sizeof(url), s);
+	char params[3000];
+	build_params(params, sizeof(params), s);
 
-	obs_data_set_string(child_settings, "url", url);
-	obs_data_set_bool(child_settings, "is_local_file", false);
+	char page[1400];
+	if (write_settings_page(params, page, sizeof(page))) {
+		ctx->local_page = true;
+		snprintf(ctx->page, sizeof(ctx->page), "%s", page);
+
+		obs_data_set_bool(child_settings, "is_local_file", true);
+		obs_data_set_string(child_settings, "local_file", page);
+		obs_data_set_string(child_settings, "url", page);
+	} else {
+		/* fallback: the page still loads, but without its settings
+		   (Chromium drops the query string on file://) */
+		ctx->local_page = false;
+		ctx->page[0] = 0;
+
+		char url[4096];
+		build_page_url(url, sizeof(url), s);
+
+		obs_data_set_bool(child_settings, "is_local_file", false);
+		obs_data_set_string(child_settings, "local_file", "");
+		obs_data_set_string(child_settings, "url", url);
+	}
+
 	obs_data_set_int(child_settings, "width", ctx->cx);
 	obs_data_set_int(child_settings, "height", ctx->cy);
 	obs_data_set_string(child_settings, "css", "");
@@ -172,9 +358,12 @@ static void *tto_create(obs_data_t *settings, obs_source_t *source)
 
 	if (ctx->child) {
 		obs_source_add_active_child(source, ctx->child);
+		blog(LOG_INFO, "[twitch-chat-overlay] source '%s' rendering %s",
+		     obs_source_get_name(source),
+		     ctx->local_page ? ctx->page : "the bundled page URL");
 	} else {
 		blog(LOG_ERROR,
-		     "[twitch-chat-overlay] could not create browser_source — "
+		     "[twitch-chat-overlay] could not create browser_source - "
 		     "the obs-browser plugin seems to be missing");
 	}
 	return ctx;
@@ -223,6 +412,81 @@ static void tto_video_render(void *data, gs_effect_t *effect)
 	struct tto_source *ctx = data;
 	if (ctx->child)
 		obs_source_video_render(ctx->child);
+}
+
+/* obs-browser throttles a browser source that is not "showing". A proxy source
+   is never showing on its own, so the state is forwarded to the child: without
+   it the preview keeps painting, and it stops when the scene is hidden. */
+static void tto_show(void *data)
+{
+	struct tto_source *ctx = data;
+	if (ctx->child)
+		obs_source_inc_showing(ctx->child);
+}
+
+static void tto_hide(void *data)
+{
+	struct tto_source *ctx = data;
+	if (ctx->child)
+		obs_source_dec_showing(ctx->child);
+}
+
+/* libobs only ticks the sources it is told about. Without this callback the
+   private browser_source is never activated, and libobs then wraps every
+   frame in its own draw effect around ours: "gs_effect_loop: An effect is
+   already active" floods the log and OBS can crash on scene teardown. */
+static void tto_enum_active_sources(void *data,
+				    obs_source_enum_proc_t enum_callback,
+				    void *param)
+{
+	struct tto_source *ctx = data;
+	if (ctx->child)
+		enum_callback(ctx->source, ctx->child, param);
+}
+
+/* OBS routes the source's Interactions window to this source, so the mouse and
+   keyboard events go to us. Hand them to the page. Without this the documented
+   "right-click the source -> Interactions..." path does nothing. */
+static void tto_mouse_click(void *data, const struct obs_mouse_event *event,
+			    int32_t type, bool mouse_up, uint32_t click_count)
+{
+	struct tto_source *ctx = data;
+	if (ctx->child)
+		obs_source_send_mouse_click(ctx->child, event, type, mouse_up,
+					    click_count);
+}
+
+static void tto_mouse_move(void *data, const struct obs_mouse_event *event,
+			   bool mouse_leave)
+{
+	struct tto_source *ctx = data;
+	if (ctx->child)
+		obs_source_send_mouse_move(ctx->child, event, mouse_leave);
+}
+
+static void tto_mouse_wheel(void *data,
+			    const struct obs_mouse_event *event, int x_delta,
+			    int y_delta)
+{
+	struct tto_source *ctx = data;
+	if (ctx->child)
+		obs_source_send_mouse_wheel(ctx->child, event, x_delta,
+					    y_delta);
+}
+
+static void tto_focus(void *data, bool focus)
+{
+	struct tto_source *ctx = data;
+	if (ctx->child)
+		obs_source_send_focus(ctx->child, focus);
+}
+
+static void tto_key_click(void *data, const struct obs_key_event *event,
+			  bool key_up)
+{
+	struct tto_source *ctx = data;
+	if (ctx->child)
+		obs_source_send_key_click(ctx->child, event, key_up);
 }
 
 static void tto_defaults(obs_data_t *settings)
@@ -366,8 +630,19 @@ bool obs_module_load(void)
 {
 	struct obs_source_info info = {0};
 	info.id = "twitch_chat_overlay";
+	info.unversioned_id = "twitch_chat_overlay";
 	info.type = OBS_SOURCE_TYPE_INPUT;
-	info.output_flags = OBS_SOURCE_VIDEO;
+	/* OBS_SOURCE_CUSTOM_DRAW: this source only draws a child source, so
+	   libobs must not set up its own effect for the frame (see the note on
+	   tto_enum_active_sources).
+	   OBS_SOURCE_DO_NOT_DUPLICATE: one browser page per source - duplicating
+	   the source (preview + program, filters) would spin up a second CEF
+	   browser on the same page.
+	   OBS_SOURCE_INTERACTION: enables the Interactions window, which is how
+	   the channel is typed in from the preview. */
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW |
+			    OBS_SOURCE_INTERACTION |
+			    OBS_SOURCE_DO_NOT_DUPLICATE;
 	info.icon_type = OBS_ICON_TYPE_BROWSER;
 	info.get_name = tto_get_name;
 	info.create = tto_create;
@@ -378,8 +653,17 @@ bool obs_module_load(void)
 	info.get_width = tto_get_width;
 	info.get_height = tto_get_height;
 	info.video_render = tto_video_render;
+	info.show = tto_show;
+	info.hide = tto_hide;
+	info.enum_active_sources = tto_enum_active_sources;
+	info.enum_all_sources = tto_enum_active_sources;
+	info.mouse_click = tto_mouse_click;
+	info.mouse_move = tto_mouse_move;
+	info.mouse_wheel = tto_mouse_wheel;
+	info.focus = tto_focus;
+	info.key_click = tto_key_click;
 
 	obs_register_source(&info);
-	blog(LOG_INFO, "[twitch-chat-overlay] plugin loaded (v1.0.0)");
+	blog(LOG_INFO, "[twitch-chat-overlay] plugin loaded (v1.0.2)");
 	return true;
 }

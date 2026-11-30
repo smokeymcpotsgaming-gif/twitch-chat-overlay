@@ -7,7 +7,8 @@ dialog. Chat connects to Twitch anonymously — **no API keys, no login**.
 It wraps the bundled `data/overlay.html` (same overlay as the standalone
 browser-source version, tested rendering: badges, username colors, Twitch
 emotes, sub/raid/room notices, ban handling, responsive scaling) inside an
-internal `browser_source`, and passes the properties to it as URL parameters.
+internal `browser_source`, and hands the properties to it through a generated
+local page — see *How the settings get to the page* below.
 
 ## What you get in OBS
 
@@ -28,6 +29,40 @@ Sources → **+** → **Twitch Chat Overlay**:
 Settings are ordinary OBS scene-collection properties — they save and reload
 automatically. (The overlay's built-in `S` panel is still there too; its
 memory kicks in only when the plugin properties haven't changed.)
+
+## How the settings get to the page
+
+The Properties dialog values cannot travel in a URL. A browser source loads
+the bundled page in obs-browser's **local file** mode (`is_local_file` +
+`local_file`), which serves it from obs-browser's own `http://absolute/`
+origin, and Chromium drops the query string on local file loads. A URL like
+`overlay.html?channel=x&template=neon` therefore arrives with an **empty**
+query: the properties are ignored and the page silently falls back to its own
+saved memory. That is why properties appeared to do nothing.
+
+So the plugin writes the settings **into the page**:
+
+1. `build_params()` turns the properties into a URL-encoded parameter string.
+2. `write_settings_page()` copies `overlay.html` into the plugin's data folder
+   as `tto-settings-<hash>.html` with
+   `<script>window.__TTO_QUERY="…"</script>` injected after `<head>`.
+   The hash is of the settings, and only the newest generated file is kept.
+3. The child browser source is pointed at that file with `is_local_file` +
+   `local_file`.
+4. `overlay.html` reads `window.__TTO_QUERY` exactly like a query string (it
+   wins over panel memory when it changed), so Properties changes apply, and a
+   changed setting produces a new file name — a new URL — so obs-browser
+   actually reloads instead of skipping the update.
+
+Two source-level details matter for a source that only draws a child source:
+
+- `output_flags` must include **`OBS_SOURCE_CUSTOM_DRAW`**. Without it libobs
+  starts its own effect pass around `video_render`, the child starts one
+  inside it, and the log fills with `gs_effect_loop: An effect is already
+  active` — nothing renders, and OBS can crash during scene load.
+- The source must implement **`enum_active_sources`** and report the child.
+  That is how libobs activates and ticks it; without it the CEF browser is
+  never created and the source renders nothing.
 
 ## Requirements
 
@@ -82,9 +117,28 @@ cmake --build build --config Release
 OBS/
   obs-plugins/64bit/twitch-chat-overlay.dll
   data/obs-plugins/twitch-chat-overlay/
-    overlay.html          <- the overlay renderer
+    overlay.html          <- the overlay renderer (template)
     locale/en-US.ini
+    tto-settings-<hash>.html   <- generated at runtime: the page with the
+                                  current settings injected (auto-cleaned)
 ```
+
+### Install without building OBS (per-user, no admin)
+
+OBS 30+ also loads plugins from the per-user plugin folder, which is writable
+without Administrator rights and does not need an obs-studio build tree for
+`find_package(libobs)`:
+
+```
+C:\ProgramData\obs-studio\plugins\twitch-chat-overlay\
+  bin\64bit\twitch-chat-overlay.dll
+  data\overlay.html
+  data\locale\en-US.ini
+```
+
+Copy the built `build\Release\twitch-chat-overlay.dll` and the `data\` folder
+there, then start OBS. Keep the generated pages in this folder — the plugin
+writes them next to `overlay.html`.
 
 ## Troubleshooting
 
@@ -94,5 +148,12 @@ OBS/
   Twitch chat" card — right-click the source → **Interactions…** and type it
   there (or set it in Properties). The top-left status line also reports
   connection state.
-- **Props changes don't apply** → they always do: the plugin rewrites the page
-  URL when properties change, which overrides any saved panel tweaks.
+- **Props changes don't apply** → check the OBS log for the line
+  `[twitch-chat-overlay] settings page: …\tto-settings-<hash>.html`. If it is
+  missing, the plugin cannot write into its data folder, so it falls back to a
+  plain `file://` URL, where Chromium drops the query string and the settings
+  are lost. Install into a writable plugin folder (see *Install without
+  building OBS*), and keep the page template named exactly `overlay.html`.
+- **`gs_effect_loop: An effect is already active` flooding the log** → the
+  source is drawing a child source without `OBS_SOURCE_CUSTOM_DRAW` (see
+  *How the settings get to the page*). This also crashes OBS on scene load.
