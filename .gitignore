@@ -1,0 +1,18 @@
+# runtime state (never upload)
+twitch-chat-overlay/window-size.txt
+twitch-chat-overlay/tto-chrome-profile/
+twitch-chat-overlay/chrome-profile/
+
+# build output
+obs-twitch-chat-overlay/build/
+*.dll
+*.obj
+*.pdb
+
+# secrets and logs (never upload)
+.github-token
+*.token
+.env
+*.log
+*.tmp
+*.bak
